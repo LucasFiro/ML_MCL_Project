@@ -205,9 +205,10 @@ def make_synthetic(n_patients=200, n_genes=600, dim=32, seed=0):
             pool = np.arange(n_genes)
         for g in rng.choice(pool, int(rng.integers(10, 35)), replace=False):
             edges.append(("disease_protein", d0 + i, g))
-    for i in range(n_drug):  # relations hors diffusion : doivent être ignorées
-        for g in rng.choice(n_genes, 5, replace=False):
-            edges.append(("drug_protein", r0 + i, g))
+        for i in range(n_mod * n_drug_per):  # indications : médicament d'un sous-type -> ses maladies
+            m = i // n_drug_per
+            for j in range(m * n_dis_per, (m + 1) * n_dis_per):
+                edges.append(("indication", r0 + i, d0 + j))
     edges = pd.DataFrame(edges, columns=["relation", "x_index", "y_index"])
     edges = pd.concat([edges, edges.rename(columns={"x_index": "y_index", "y_index": "x_index"})],
                       ignore_index=True)
@@ -226,8 +227,10 @@ def make_synthetic(n_patients=200, n_genes=600, dim=32, seed=0):
         drug_emb[i] += centers[i // n_drug_per]
     emb = {GENE: gene_emb.astype(np.float32), DISEASE: dis_emb.astype(np.float32),
            DRUG: drug_emb.astype(np.float32)}
-    kg = KnowledgeGraph(nodes, edges, emb, None)
-
+    w_rels = rng.normal(size=(6, dim)).astype(np.float32)   # faux décodeur : la ligne 3 = "indication"
+    w_rels[3] = 1.0
+    kg = KnowledgeGraph(nodes, edges, emb, w_rels)
+    
     # --- patients ------------------------------------------------------------
     labels = rng.choice(subtypes, n_patients, p=[.45, .2, .17, .1, .08])
     X = rng.normal(size=(n_patients, n_genes))
