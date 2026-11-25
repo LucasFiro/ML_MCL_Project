@@ -1,1 +1,7 @@
-
+numpy
+pandas
+scipy
+scikit-learn
+matplotlib
+torch          # only to read model.pt (w_rels)
+mygene         # Ensembl -> gene symbol (or pass --mapping-csv)
