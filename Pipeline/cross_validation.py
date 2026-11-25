@@ -21,8 +21,9 @@ from analysis import make_null_seeds
 
 
 def _features(disease_scores: np.ndarray) -> np.ndarray:
+    if disease_scores.min() < 0:   # z-scores ('null_z') : déjà centrés, pas de log
+        return disease_scores
     return np.log10(disease_scores + 1e-6)  # scores très asymétriques -> échelle log
-
 
 def cross_validate(X: np.ndarray, labels: np.ndarray, model_factory, null_kinds=("random", "degree_matched"),
                    n_splits: int = 5, seed: int = 0) -> pd.DataFrame:
