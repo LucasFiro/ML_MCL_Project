@@ -72,13 +72,27 @@ def build_ppr_graph(kg: KnowledgeGraph, relations=DEFAULT_PPR_RELATIONS) -> PPRG
     return PPRGraph(A, local_of, np.where(is_dis)[0], used[is_dis], deg)
 
 
+DEGREE_MODES = ("none", "stationary", "null_z")
+
+
+def _degree_mode(degree_correct) -> str:
+    """Accepte l'ancien booléen (True -> 'stationary', False -> 'none') ou un nom de mode."""
+    if isinstance(degree_correct, bool):
+        return "stationary" if degree_correct else "none"
+    assert degree_correct in DEGREE_MODES, f"degree_correct doit être dans {DEGREE_MODES}"
+    return degree_correct
+
+
 def personalized_pagerank(graph: PPRGraph, seed_nodes: list, alpha: float = 0.15,
-                          n_iter: int = 40, batch: int = 64, degree_correct: bool = True) -> np.ndarray:
+                          n_iter: int = 40, batch: int = 64, degree_correct: bool | str = True) -> np.ndarray:
     """Scores de chaque maladie pour chaque patiente. seed_nodes : liste d'arrays d'indices GLOBAUX.
 
-    degree_correct=True divise par la masse stationnaire (~degré) : le score devient un
-    *enrichissement* et non plus le simple reflet de la connectivité (cf. diapo 6).
+    degree_correct=True / 'stationary' divise par la masse stationnaire (~degré) : le score devient
+    un *enrichissement* et non plus le simple reflet de la connectivité (cf. diapo 6).
+    'none' (ou False) renvoie la masse brute. 'null_z' se gère dans PatientToDrugModel
+    (il faut un contrôle nul) : ici il revient à 'none'.
     """
+    degree_correct = _degree_mode(degree_correct) == "stationary"
     n_nodes = graph.A.shape[0]
     out = np.zeros((len(seed_nodes), len(graph.disease_local)), dtype=np.float32)
     for s in range(0, len(seed_nodes), batch):
@@ -143,25 +157,60 @@ def score_drugs(kg: KnowledgeGraph, pseudo: np.ndarray, rel: np.ndarray | None =
 # Modèle complet
 # --------------------------------------------------------------------------
 class PatientToDrugModel:
+    """Patiente -> signature -> maladies (PPR) -> pseudo-maladie -> médicaments.
+
+    degree_correct :
+      'none'       masse PPR brute (les hubs dominent)
+      'stationary' divisée par la masse stationnaire (≈ degré)       [= True, ancien défaut]
+      'null_z'     z-score de chaque maladie par rapport à des signatures
+                   nulles « même degré » : (score - moyenne_nulle) / écart-type_nul.
+                   Répond à : « cette maladie sort-elle plus que pour des gènes
+                   au hasard de même connectivité ? »
+    """
+
     def __init__(self, kg: KnowledgeGraph, graph: PPRGraph, col_nodes: np.ndarray, k: int = 100,
                  sig_mode: str = "abs", alpha: float = 0.15, top_n: int = 10,
-                 degree_correct: bool = True, emb_mode: str = "mix", rel: np.ndarray | None = None):
+                 degree_correct: bool | str = True, emb_mode: str = "mix", rel: np.ndarray | None = None,
+                 n_null: int = 200, seed: int = 0):
         self.kg, self.graph, self.col_nodes = kg, graph, np.asarray(col_nodes)
         self.extractor = SignatureExtractor(k, sig_mode)
-        self.alpha, self.top_n, self.degree_correct = alpha, top_n, degree_correct
+        self.alpha, self.top_n = alpha, top_n
+        self.degree_mode = _degree_mode(degree_correct)
         self.emb_mode, self.rel = emb_mode, rel
+        self.n_null, self.seed = n_null, seed
 
-    def fit(self, X: np.ndarray):
-        self.extractor.fit(X)
+    def fit(self, X: np.ndarray, X_ref: np.ndarray | None = None):
+        """X_ref : matrice de référence pour les z-scores (ex. tissu normal, même colonnes que X).
+
+        Par défaut (None) la référence est la cohorte elle-même : on trouve ce qui distingue une
+        patiente des AUTRES cancers du sein, pas ce qui distingue un cancer du sein d'un tissu sain.
+        """
+        self.extractor.fit(X if X_ref is None else X_ref)
+        if self.degree_mode == "null_z":
+            self._fit_null(X)
         return self
+
+    def _fit_null(self, X: np.ndarray):
+        from analysis import make_null_seeds  # import local : évite un import circulaire
+        rng = np.random.default_rng(self.seed)
+        real = self.seeds(X)
+        pick = rng.choice(len(real), min(self.n_null, len(real)), replace=False)
+        gdeg = self.graph.degree[self.graph.local_of[self.col_nodes]]
+        null = make_null_seeds("degree_matched", [real[i] for i in pick], self.col_nodes, gdeg, seed=self.seed)
+        raw = personalized_pagerank(self.graph, null, self.alpha, degree_correct="none")
+        self.null_mean_ = raw.mean(axis=0)
+        self.null_std_ = raw.std(axis=0) + 1e-12
 
     def seeds(self, X: np.ndarray) -> list:
         """Signature de chaque patiente, sous forme d'indices globaux de nœuds."""
         return [self.col_nodes[row] for row in self.extractor.transform(X)]
 
     def disease_scores(self, seeds: list) -> np.ndarray:
-        return personalized_pagerank(self.graph, seeds, self.alpha, degree_correct=self.degree_correct)
-
+        if self.degree_mode == "null_z":
+            raw = personalized_pagerank(self.graph, seeds, self.alpha, degree_correct="none")
+            return (raw - self.null_mean_) / self.null_std_
+        return personalized_pagerank(self.graph, seeds, self.alpha, degree_correct=self.degree_mode)
+    
     def predict(self, X: np.ndarray, seeds: list | None = None) -> dict:
         seeds = self.seeds(X) if seeds is None else seeds
         dis = self.disease_scores(seeds)
