@@ -5,6 +5,12 @@ Test rapide sans les vraies données :
 
 Vraies données (transcriptomique seule, première version) :
     python main.py --data-dir "C:/Users/lucas/ML_MCL_Project/Data" --k 100
+
+Options utiles :
+    --degree-correct none|stationary|null_z   correction du biais de degré (défaut : stationary)
+    --emb-mode genes|diseases|mix             pseudo-maladie (genes = méthode 2, sans PageRank)
+    --rel auto|none                           auto = ligne 'indication' de w_rels trouvée par AUROC
+    --target breast                           motif des maladies cibles (sous-objectif 1)
 """
 from __future__ import annotations
 
@@ -17,9 +23,11 @@ import pandas as pd
 import analysis
 import plotting
 from cross_validation import cross_validate, summarize
+from evaluation import evaluate_vs_nulls
 from load_data import (PAM50, align_to_kg, build_gene_matrix, ensembl_to_symbol, load_kg, load_omics,
                        make_synthetic)
-from model import DEFAULT_PPR_RELATIONS, PatientToDrugModel, build_ppr_graph
+from model import DEFAULT_PPR_RELATIONS, DEGREE_MODES, PatientToDrugModel, build_ppr_graph
+from relations import find_relation_row
 from tools import strip_ensembl_version
 
 
@@ -31,19 +39,19 @@ def parse_args():
     p.add_argument("--mapping-csv", default=None, help="CSV (colonnes ensembl,symbol) au lieu de mygene")
     p.add_argument("--k", type=int, default=100, help="taille de la signature par patiente")
     p.add_argument("--top-n", type=int, default=10, help="nb de maladies gardées (3, 5, 10...)")
-    p.add_argument("--no-degree-correct", action="store_true")
+    p.add_argument("--degree-correct", default="stationary", choices=DEGREE_MODES)
+    p.add_argument("--emb-mode", default="mix", choices=["genes", "diseases", "mix"])
+    p.add_argument("--rel", default="auto", choices=["auto", "none"],
+                   help="auto : vecteur 'indication' de w_rels ; none : produit scalaire simple")
+    p.add_argument("--target", default="breast", help="motif des maladies cibles (sous-objectif 1)")
     p.add_argument("--n-splits", type=int, default=5)
     p.add_argument("--skip-cv", action="store_true")
     p.add_argument("--out", default="results")
     return p.parse_args()
 
 
-def main():
-    args = parse_args()
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-
-    # ---- 1. Chargement ---------------------------------------------------
+def load_inputs(args, out: Path):
+    """Charge le KG et les omiques. Retourne X, labels, patients, kg, col_nodes, expected."""
     if args.synthetic:
         X_df, meta, kg, expected = make_synthetic()
     else:
@@ -61,14 +69,44 @@ def main():
     labels = meta.loc[X_df.index, PAM50].to_numpy()
     keep = pd.notna(labels)
     X, labels = X_df.to_numpy(dtype=np.float32)[keep], labels[keep].astype(str)
-    print(f"{len(labels)} patientes | {X.shape[1]} gènes | sous-types : {{k: int(v) for k, v in pd.Series(labels).value_counts().items()}}")
+    counts = {k: int(v) for k, v in pd.Series(labels).value_counts().items()}
+    print(f"{len(labels)} patientes | {X.shape[1]} gènes | sous-types : {counts}")
+
+    return X, labels, X_df.index[keep], kg, col_nodes, expected
+
+
+def indication_vector(kg, mode: str = "auto"):
+    """Vecteur w_rel de la relation 'indication' (ou None = produit scalaire)."""
+    if mode == "none" or kg.w_rels is None:
+        return None
+    try:
+        table = find_relation_row(kg, "indication")
+    except ValueError as e:
+        print(f"⚠️ {e} -> produit scalaire simple")
+        return None
+    print(table.head(4).to_string(index=False))
+    best = table[table["row"] != "dot product (no w_rel)"].iloc[0]
+    print(f"-> ligne {best['row']} de w_rels utilisée (AUROC {best['auroc']:.3f})")
+    return kg.w_rels[int(best["row"])]
+
+
+def main():
+    args = parse_args()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+
+    # ---- 1. Chargement ---------------------------------------------------
+    X, labels, patients, kg, col_nodes, expected = load_inputs(args, out)
+    if args.synthetic and args.target == "breast":
+        args.target = "LumA"  # le jeu synthétique n'a pas de maladie "breast"
 
     # ---- 2. Modèle -------------------------------------------------------
     graph = build_ppr_graph(kg, DEFAULT_PPR_RELATIONS)
+    rel = indication_vector(kg, args.rel)
 
     def factory():
         return PatientToDrugModel(kg, graph, col_nodes, k=args.k, top_n=args.top_n,
-                                  degree_correct=not args.no_degree_correct)
+                                  degree_correct=args.degree_correct, emb_mode=args.emb_mode, rel=rel)
 
     model = factory().fit(X)
     pred = model.predict(X)
@@ -95,8 +133,13 @@ def main():
     print("\nRang des médicaments attendus (1 = meilleur) :")
     print(ranks.to_string())
 
-    # ---- 4. Export des classements par patiente ---------------------------------
-    patients = X_df.index[keep]
+    # ---- 4. Sous-objectifs 1 et 2 : réel vs contrôles nuls ----------------------
+    print("\nÉvaluation (réel vs contrôles nuls) :")
+    ev = evaluate_vs_nulls(model, X, args.target)
+    print(ev.to_string())
+    ev.to_csv(out / "evaluation_vs_nulls.csv")
+
+    # ---- 5. Export des classements par patiente ---------------------------------
     top_d = np.argsort(-pred["disease_scores"], axis=1)[:, :args.top_n]
     top_m = np.argsort(-pred["drug_scores"], axis=1)[:, :args.top_n]
     pd.DataFrame({"patient": patients, "subtype": labels,
@@ -104,7 +147,7 @@ def main():
                   "top_drugs": ["; ".join(drug_names[r]) for r in top_m]}).to_csv(
         out / "patient_rankings.csv", index=False)
 
-    # ---- 5. Validation croisée contre les contrôles nuls -------------------------
+    # ---- 6. Validation croisée contre les contrôles nuls -------------------------
     if not args.skip_cv:
         print("\nValidation croisée (réel vs contrôles nuls)...")
         cv = cross_validate(X, labels, factory, n_splits=args.n_splits)
