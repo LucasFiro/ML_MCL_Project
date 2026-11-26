@@ -16,10 +16,10 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from analysis import make_null_seeds
+from analysis import make_null_seeds, top_n_binary
 from load_data import KnowledgeGraph
 from relations import known_pairs
-from tools import top_k_indices
+from tools import jaccard_from_binary, top_k_indices
 
 
 # Targets
@@ -63,10 +63,10 @@ def drug_ranks(scores: np.ndarray, ref_pos: np.ndarray, ks=(10, 50, 100)) -> dic
 
 # Real signatures vs null controls
 def evaluate_vs_nulls(model, X: np.ndarray, target_pattern: str = "breast",
-                      null_kinds=("random", "degree_matched"), seed: int = 0) -> pd.DataFrame:
+                      null_kinds=("random", "degree_matched"), seed: int = 0, subtypes=None) -> pd.DataFrame:
     """One row per condition (real + null controls) with sub-goal 1 and sub-goal 2 metrics.
 
-    `model` is a fitted model.PatientToDrugModel.
+    `model` is a fitted model.PatientToDrugModel. `subtypes` is only needed for anchor='subtype'.
     """
     real = model.seeds(X)
     gdeg = model.graph.degree[model.graph.local_of[model.col_nodes]]
@@ -80,11 +80,94 @@ def evaluate_vs_nulls(model, X: np.ndarray, target_pattern: str = "breast",
 
     rows, ref = [], None
     for cond, seeds in conditions.items():
-        pred = model.predict(X, seeds=seeds)
+        pred = model.predict(X, seeds=seeds, subtypes=subtypes)
         if ref is None:
             ref = reference_drugs(model.kg, model.graph.disease_nodes, tgt, pred["drug_nodes"])
             print(f"{len(ref)} reference drugs (indications of the target diseases)")
         rows.append({"condition": cond,
                      **hit_rate(pred["disease_scores"], tgt),
                      **drug_ranks(pred["drug_scores"], ref)})
+    return pd.DataFrame(rows).set_index("condition").round(3)
+
+
+# --------------------------------------------------------------------------
+# Personnalisation (variante ancrée : anchor != 'none')
+# --------------------------------------------------------------------------
+# Avec une ancre 'breast cancer', les médicaments du sein sortent bien classés par construction :
+# la question devient « le classement se déplace-t-il dans le bon sens selon la patiente ? ».
+# Groupes de médicaments -> sous-types chez qui ils devraient monter (connaissances cliniques générales).
+DRUG_GROUPS_BRCA = {
+    "antiHER2": (["Trastuzumab", "Pertuzumab", "Lapatinib", "Neratinib", "Tucatinib"], ["Her2"]),
+    "hormono": (["Tamoxifen", "Letrozole", "Anastrozole", "Exemestane", "Fulvestrant"], ["LumA", "LumB"]),
+}
+
+
+def rank_matrix(scores: np.ndarray) -> np.ndarray:
+    """Rang de chaque colonne dans chaque ligne (1 = meilleur score)."""
+    return (-scores).argsort(axis=1).argsort(axis=1) + 1
+
+
+def group_shift(ranks: np.ndarray, drug_names: np.ndarray, labels: np.ndarray, groups: dict) -> dict:
+    """Pour chaque groupe : rang médian chez les patientes visées (in), chez les autres (out),
+    et shift = out - in (> 0 : le groupe est mieux classé chez les patientes visées)."""
+    lower = np.char.lower(np.asarray(drug_names).astype(str))
+    labels = np.asarray(labels)
+    out = {}
+    for g, (drugs, sts) in groups.items():
+        cols = np.where(np.isin(lower, [d.lower() for d in drugs]))[0]
+        mask = np.isin(labels, sts)
+        if len(cols) == 0 or not mask.any() or mask.all():
+            out.update({f"{g}_rank_in": np.nan, f"{g}_rank_out": np.nan, f"{g}_shift": np.nan})
+            continue
+        r_in = float(np.median(ranks[mask][:, cols]))
+        r_out = float(np.median(ranks[~mask][:, cols]))
+        out.update({f"{g}_rank_in": r_in, f"{g}_rank_out": r_out, f"{g}_shift": r_out - r_in})
+    return out
+
+
+def personalization_metrics(drug_scores: np.ndarray, drug_names: np.ndarray, labels: np.ndarray,
+                            ref_pos: np.ndarray, groups: dict, top: int = 20) -> dict:
+    """Métriques de personnalisation d'une matrice (patientes x médicaments).
+
+    ref_median_rank    rang médian des médicaments de référence (garde-fou : ne doit pas s'effondrer)
+    jaccard_topN       recouvrement moyen des top-N entre patientes (1 = tout le monde a la même liste)
+    jaccard_topN_spec  recouvrement intra-sous-type moins inter-sous-types (> 0 = listes propres au sous-type)
+    <groupe>_shift     gain de rang du groupe chez les patientes visées (cf. group_shift)
+    """
+    labels = np.asarray(labels)
+    ranks = rank_matrix(drug_scores)
+    sim = jaccard_from_binary(top_n_binary(drug_scores, top))
+    off = ~np.eye(len(sim), dtype=bool)
+    same = labels[:, None] == labels[None, :]
+    return {"ref_median_rank": float(np.median(ranks[:, ref_pos])) if len(ref_pos) else np.nan,
+            f"jaccard_top{top}": float(sim[off].mean()),
+            f"jaccard_top{top}_spec": float(sim[same & off].mean() - sim[~same].mean()),
+            **group_shift(ranks, drug_names, labels, groups)}
+
+
+def evaluate_personalization(model, X: np.ndarray, labels: np.ndarray, subtypes=None,
+                             groups: dict = DRUG_GROUPS_BRCA, target_pattern: str = "breast",
+                             null_kinds=("random", "degree_matched"), top: int = 20,
+                             seed: int = 0) -> pd.DataFrame:
+    """Une ligne par condition (réel + contrôles nuls) avec les métriques de personnalisation.
+
+    Dans les contrôles nuls, seule la signature est remplacée ; l'ancre (et donc le sous-type
+    pour anchor='subtype') reste celle de la patiente. Un écart réel/nul mesure donc ce
+    qu'apporte le profil de la patiente au-delà de l'ancre.
+    """
+    real = model.seeds(X)
+    gdeg = model.graph.degree[model.graph.local_of[model.col_nodes]]
+    conditions = {"real": real}
+    for kind in null_kinds:
+        conditions[kind] = make_null_seeds(kind, real, model.col_nodes, gdeg, seed=seed)
+    tgt = target_diseases(model.kg.names(model.graph.disease_nodes), target_pattern)
+
+    rows, ref = [], None
+    for cond, seeds in conditions.items():
+        pred = model.predict(X, seeds=seeds, subtypes=subtypes)
+        if ref is None:
+            ref = reference_drugs(model.kg, model.graph.disease_nodes, tgt, pred["drug_nodes"])
+        names = model.kg.names(pred["drug_nodes"])
+        rows.append({"condition": cond,
+                     **personalization_metrics(pred["drug_scores"], names, labels, ref, groups, top)})
     return pd.DataFrame(rows).set_index("condition").round(3)

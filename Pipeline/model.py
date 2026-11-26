@@ -5,6 +5,11 @@ Pipeline (cf. diapo 5) :
   2. personalized_pagerank   : diffusion de ces gènes vers les nœuds "maladie"   (méthode 1)
   3. pseudo_disease_embedding: embedding 512-d d'une "pseudo-maladie"             (méthode 2)
   4. score_drugs             : score médicament = décodeur de type DistMult
+
+Variante « ancrée » (optionnelle, anchor != 'none') : au lieu d'utiliser directement la
+pseudo-maladie, on part d'un VRAI nœud maladie connu (ex. 'breast cancer') et on le déplace
+selon l'écart propre à la patiente :
+    h_patiente = unit(h_ancre) + lam * (pseudo - moyenne_cohorte) / norme_moyenne_écart
 """
 from __future__ import annotations
 
@@ -154,6 +159,54 @@ def score_drugs(kg: KnowledgeGraph, pseudo: np.ndarray, rel: np.ndarray | None =
 
 
 # --------------------------------------------------------------------------
+# 3 bis. Pseudo-maladie ancrée sur un vrai nœud maladie (optionnel)
+# --------------------------------------------------------------------------
+ANCHOR_MODES = ("none", "breast", "subtype")
+BREAST_NODE = "breast cancer"
+# Sous-types PAM50 dont le nœud TxGNN donne des médicaments cohérents. Les autres retombent
+# sur BREAST_NODE : dans TxGNN, 'luminal A' et 'luminal B' ont des embeddings identiques, et
+# 'basal-like' classe le tamoxifène en tête (incohérent : les basal sont en général ER-).
+SUBTYPE_NODES = {"Her2": "HER2 positive breast carcinoma"}
+
+
+def find_disease(kg: KnowledgeGraph, name: str) -> int:
+    """Indice global du nœud maladie de nom `name` (insensible à la casse)."""
+    dis = kg.nodes_of_type(DISEASE)
+    hit = dis[np.char.lower(kg.names(dis).astype(str)) == name.lower()]
+    if len(hit) == 0:
+        raise ValueError(f"Aucune maladie nommée '{name}' dans le graphe.")
+    return int(hit[0])
+
+
+def anchor_embeddings(kg: KnowledgeGraph, n: int, subtypes=None, anchor_node: str = BREAST_NODE,
+                      subtype_nodes: dict | None = None) -> np.ndarray:
+    """(n, dim) : embedding unitaire de l'ancre de chaque patiente.
+
+    subtypes = None -> tout le monde a l'ancre `anchor_node`.
+    Sinon, les patientes d'un sous-type présent dans `subtype_nodes` ont l'ancre de ce sous-type.
+    """
+    subtype_nodes = SUBTYPE_NODES if subtype_nodes is None else subtype_nodes
+    A = np.tile(_unit(kg.embed([find_disease(kg, anchor_node)])[0]), (n, 1))
+    if subtypes is not None:
+        subtypes = np.asarray(subtypes)
+        for st, name in subtype_nodes.items():
+            mask = subtypes == st
+            if mask.any():
+                A[mask] = _unit(kg.embed([find_disease(kg, name)])[0])
+    return A.astype(np.float32)
+
+
+def anchored_pseudo(anchor: np.ndarray, pseudo: np.ndarray, center: np.ndarray, scale: float,
+                    lam: float) -> np.ndarray:
+    """unit(ancre) + lam * écart centré, l'écart étant ramené à une norme moyenne de 1.
+
+    lam = 0 : classement de l'ancre seule (identique pour toutes les patientes d'une même ancre).
+    lam = 1 : l'écart de la patiente pèse en moyenne autant que l'ancre.
+    """
+    return anchor + lam * (pseudo - center) / scale
+
+
+# --------------------------------------------------------------------------
 # Modèle complet
 # --------------------------------------------------------------------------
 class PatientToDrugModel:
@@ -166,18 +219,27 @@ class PatientToDrugModel:
                    nulles « même degré » : (score - moyenne_nulle) / écart-type_nul.
                    Répond à : « cette maladie sort-elle plus que pour des gènes
                    au hasard de même connectivité ? »
+
+    anchor (défaut 'none' = comportement d'origine, rien ne change) :
+      'breast'     h = ancre 'breast cancer' + lam * écart centré de la patiente
+      'subtype'    idem, mais l'ancre dépend du sous-type (cf. SUBTYPE_NODES) ;
+                   il faut alors passer `subtypes` à predict()
     """
 
     def __init__(self, kg: KnowledgeGraph, graph: PPRGraph, col_nodes: np.ndarray, k: int = 100,
                  sig_mode: str = "abs", alpha: float = 0.15, top_n: int = 10,
                  degree_correct: bool | str = True, emb_mode: str = "mix", rel: np.ndarray | None = None,
-                 n_null: int = 200, seed: int = 0):
+                 n_null: int = 200, seed: int = 0, anchor: str = "none", lam: float = 0.5,
+                 anchor_node: str = BREAST_NODE, subtype_nodes: dict | None = None):
         self.kg, self.graph, self.col_nodes = kg, graph, np.asarray(col_nodes)
         self.extractor = SignatureExtractor(k, sig_mode)
         self.alpha, self.top_n = alpha, top_n
         self.degree_mode = _degree_mode(degree_correct)
         self.emb_mode, self.rel = emb_mode, rel
         self.n_null, self.seed = n_null, seed
+        assert anchor in ANCHOR_MODES, f"anchor doit être dans {ANCHOR_MODES}"
+        self.anchor, self.lam = anchor, lam
+        self.anchor_node, self.subtype_nodes = anchor_node, subtype_nodes
 
     def fit(self, X: np.ndarray, X_ref: np.ndarray | None = None):
         """X_ref : matrice de référence pour les z-scores (ex. tissu normal, même colonnes que X).
@@ -188,7 +250,17 @@ class PatientToDrugModel:
         self.extractor.fit(X if X_ref is None else X_ref)
         if self.degree_mode == "null_z":
             self._fit_null(X)
+        if self.anchor != "none":
+            self._fit_center(X)
         return self
+
+    def _fit_center(self, X: np.ndarray):
+        """Moyenne des pseudo-maladies de la cohorte (X) et norme moyenne de l'écart à cette moyenne."""
+        seeds = self.seeds(X)
+        base = pseudo_disease_embedding(self.kg, self.graph, seeds, self.disease_scores(seeds),
+                                        self.emb_mode, self.top_n)
+        self.center_ = base.mean(axis=0)
+        self.scale_ = float(np.linalg.norm(base - self.center_, axis=1).mean()) + 1e-12
 
     def _fit_null(self, X: np.ndarray):
         from analysis import make_null_seeds  # import local : évite un import circulaire
@@ -211,10 +283,17 @@ class PatientToDrugModel:
             return (raw - self.null_mean_) / self.null_std_
         return personalized_pagerank(self.graph, seeds, self.alpha, degree_correct=self.degree_mode)
     
-    def predict(self, X: np.ndarray, seeds: list | None = None) -> dict:
+    def predict(self, X: np.ndarray, seeds: list | None = None, subtypes=None) -> dict:
+        """subtypes : un sous-type par patiente, utilisé seulement si anchor == 'subtype'."""
         seeds = self.seeds(X) if seeds is None else seeds
         dis = self.disease_scores(seeds)
         pseudo = pseudo_disease_embedding(self.kg, self.graph, seeds, dis, self.emb_mode, self.top_n)
+        if self.anchor != "none":
+            if self.anchor == "subtype" and subtypes is None:
+                raise ValueError("anchor='subtype' : passer `subtypes` à predict().")
+            A = anchor_embeddings(self.kg, len(seeds), subtypes if self.anchor == "subtype" else None,
+                                  self.anchor_node, self.subtype_nodes)
+            pseudo = anchored_pseudo(A, pseudo, self.center_, self.scale_, self.lam)
         drugs, drug_nodes = score_drugs(self.kg, pseudo, self.rel)
         return {"seeds": seeds, "disease_scores": dis, "pseudo": pseudo,
                 "drug_scores": drugs, "drug_nodes": drug_nodes}
