@@ -11,6 +11,12 @@ Options utiles :
     --emb-mode genes|diseases|mix             pseudo-maladie (genes = méthode 2, sans PageRank)
     --rel auto|none                           auto = ligne 'indication' de w_rels trouvée par AUROC
     --target breast                           motif des maladies cibles (sous-objectif 1)
+
+Variante ancrée (optionnelle, n'affecte pas la version d'origine) :
+    --anchor breast|subtype|subtype_pred      part d'un vrai nœud maladie + écart propre à la patiente
+    --lam 0.5                                 poids de l'écart (0 = ancre seule)
+    --cv-baseline                             CV de référence : expression brute, signature binaire
+    Sorties dans results/anchor_<ancre>_lam<lam>/ (dont personalization_vs_nulls.csv).
 """
 from __future__ import annotations
 
@@ -22,8 +28,10 @@ import pandas as pd
 
 import analysis
 import plotting
-from cross_validation import cross_validate, summarize
-from evaluation import evaluate_vs_nulls
+from sklearn.metrics import balanced_accuracy_score
+
+from cross_validation import baseline_cv, cross_validate, predict_subtypes_cv, summarize
+from evaluation import DRUG_GROUPS_BRCA, evaluate_personalization, evaluate_vs_nulls
 from load_data import (PAM50, align_to_kg, build_gene_matrix, ensembl_to_symbol, load_kg, load_omics,
                        make_synthetic)
 from model import DEFAULT_PPR_RELATIONS, DEGREE_MODES, PatientToDrugModel, build_ppr_graph
@@ -47,7 +55,40 @@ def parse_args():
     p.add_argument("--n-splits", type=int, default=5)
     p.add_argument("--skip-cv", action="store_true")
     p.add_argument("--out", default="results")
+    # --- variante ancrée (optionnelle ; 'none' = comportement d'origine) ---
+    p.add_argument("--anchor", default="none", choices=["none", "breast", "subtype", "subtype_pred"],
+                   help="breast : ancre 'breast cancer' ; subtype : ancre du vrai sous-type PAM50 ; "
+                        "subtype_pred : ancre du sous-type prédit hors pli à partir de l'expression")
+    p.add_argument("--lam", type=float, default=0.5, help="poids de l'écart propre à la patiente")
+    p.add_argument("--anchor-node", default=None, help="nom du nœud d'ancrage (défaut : 'breast cancer')")
+    p.add_argument("--cv-baseline", action="store_true",
+                   help="ajoute à la CV les références expression brute et signature binaire")
     return p.parse_args()
+
+
+SYN_SUBTYPES = ["LumA", "LumB", "Basal", "Her2", "Normal"]  # ordre de make_synthetic
+
+
+def anchor_setup(args, X, labels, expected):
+    """Variante ancrée -> (kwargs du modèle, sous-type de chaque patiente ou None, groupes de médicaments)."""
+    if args.anchor == "none":
+        return {}, None, None
+    kw = {"anchor": "breast" if args.anchor == "breast" else "subtype", "lam": args.lam}
+    if args.synthetic:  # pas de 'breast cancer' : ancre = une maladie de fond, un nœud par sous-type
+        kw["anchor_node"] = args.anchor_node or "disease_bg_20"
+        kw["subtype_nodes"] = {st: f"disease_{st}_{4 * m}" for m, st in enumerate(SYN_SUBTYPES)}
+        groups = {st: (drugs, [st]) for st, drugs in expected.items()}
+    else:
+        if args.anchor_node:
+            kw["anchor_node"] = args.anchor_node
+        groups = DRUG_GROUPS_BRCA
+    subtypes = None
+    if args.anchor == "subtype":
+        subtypes = labels
+    elif args.anchor == "subtype_pred":
+        subtypes = predict_subtypes_cv(X, labels, args.n_splits)
+        print(f"Sous-type prédit hors pli : accuracy équilibrée = {balanced_accuracy_score(labels, subtypes):.3f}")
+    return kw, subtypes, groups
 
 
 def load_inputs(args, out: Path):
@@ -92,6 +133,8 @@ def indication_vector(kg, mode: str = "auto"):
 
 def main():
     args = parse_args()
+    if args.anchor != "none" and args.out == "results":  # ne pas écraser les résultats de la version d'origine
+        args.out = f"results/anchor_{args.anchor}_lam{args.lam:g}"
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -104,12 +147,15 @@ def main():
     graph = build_ppr_graph(kg, DEFAULT_PPR_RELATIONS)
     rel = indication_vector(kg, args.rel)
 
-    def factory():
-        return PatientToDrugModel(kg, graph, col_nodes, k=args.k, top_n=args.top_n,
-                                  degree_correct=args.degree_correct, emb_mode=args.emb_mode, rel=rel)
+    anchor_kw, subtypes, groups = anchor_setup(args, X, labels, expected)
 
-    model = factory().fit(X)
-    pred = model.predict(X)
+    def factory(**extra):
+        return PatientToDrugModel(kg, graph, col_nodes, k=args.k, top_n=args.top_n,
+                                  degree_correct=args.degree_correct, emb_mode=args.emb_mode, rel=rel,
+                                  **extra)
+
+    model = factory(**anchor_kw).fit(X)
+    pred = model.predict(X, subtypes=subtypes)
     print("Prédictions : maladies", pred["disease_scores"].shape, "| médicaments", pred["drug_scores"].shape)
 
     # ---- 3. Analyse ------------------------------------------------------
@@ -135,9 +181,17 @@ def main():
 
     # ---- 4. Sous-objectifs 1 et 2 : réel vs contrôles nuls ----------------------
     print("\nÉvaluation (réel vs contrôles nuls) :")
-    ev = evaluate_vs_nulls(model, X, args.target)
+    ev = evaluate_vs_nulls(model, X, args.target, subtypes=subtypes)
     print(ev.to_string())
     ev.to_csv(out / "evaluation_vs_nulls.csv")
+
+    # ---- 4 bis. Variante ancrée : personnalisation, réel vs contrôles nuls -------
+    if args.anchor != "none":
+        print(f"\nPersonnalisation (ancre '{args.anchor}', lam = {args.lam:g}) : réel vs contrôles nuls")
+        print("  <groupe>_shift > 0 : le groupe est mieux classé chez les patientes visées")
+        pers = evaluate_personalization(model, X, labels, subtypes, groups, args.target)
+        print(pers.to_string())
+        pers.to_csv(out / "personalization_vs_nulls.csv")
 
     # ---- 5. Export des classements par patiente ---------------------------------
     top_d = np.argsort(-pred["disease_scores"], axis=1)[:, :args.top_n]
@@ -150,7 +204,10 @@ def main():
     # ---- 6. Validation croisée contre les contrôles nuls -------------------------
     if not args.skip_cv:
         print("\nValidation croisée (réel vs contrôles nuls)...")
+        # La CV n'utilise que les scores de maladies : l'ancre n'y joue aucun rôle -> modèle d'origine.
         cv = cross_validate(X, labels, factory, n_splits=args.n_splits)
+        if args.cv_baseline:
+            cv = pd.concat([cv, baseline_cv(X, labels, args.k, args.n_splits)], ignore_index=True)
         print(summarize(cv))
         cv.to_csv(out / "cv_results.csv", index=False)
         plotting.plot_cv_results(cv, out / "cv_results.png")
