@@ -19,7 +19,9 @@ Enfin, on regarde si les patientes qui ont le plus de gènes « sein » ont auss
 Usage :
     python signature_validation.py --synthetic
     python signature_validation.py --data-dir ../Data --out ../results
-Sorties : signature_validation.csv, signature_top_genes.csv, signature_validation.png
+    python signature_validation.py --data-dir ../Data --out ../results --min-expr 0.5   # filtre les gènes peu exprimés
+Sorties : signature_validation*.csv, signature_top_genes*.csv, signature_validation*.png
+(suffixe _minexpr<q> quand --min-expr > 0)
 """
 from __future__ import annotations
 
@@ -146,11 +148,14 @@ def main():
     p.add_argument("--omics", nargs="+", default=["transcriptomics"], choices=["transcriptomics", "proteomics"])
     p.add_argument("--mapping-csv", default=None)
     p.add_argument("--k", type=int, default=100)
+    p.add_argument("--min-expr", type=float, default=0.0,
+                   help="exclut les gènes dont l'expression moyenne est sous ce quantile (ex. 0.25, 0.5)")
     p.add_argument("--target", default="breast")
     p.add_argument("--out", default="results")
     args = p.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    tag = f"_minexpr{args.min_expr:g}" if args.min_expr > 0 else ""  # ne pas écraser les sorties sans filtre
 
     X, labels, _, kg, col_nodes, _ = load_inputs(args, out)
     literature = LITERATURE_GENES
@@ -159,20 +164,23 @@ def main():
 
     # 1. Signatures réelles et contrôles
     graph = build_ppr_graph(kg, DEFAULT_PPR_RELATIONS)
-    model = PatientToDrugModel(kg, graph, col_nodes, k=args.k).fit(X)
+    model = PatientToDrugModel(kg, graph, col_nodes, k=args.k, min_expr=args.min_expr).fit(X)
+    keep = model.extractor.keep_
+    print(f"Gènes autorisés dans la signature : {keep.sum()} / {len(keep)} (min_expr = {args.min_expr})")
     seeds_idx = model.extractor.transform(X)
     real = [col_nodes[row] for row in seeds_idx]
-    gdeg = graph.degree[graph.local_of[col_nodes]]
+    # Contrôles tirés parmi les MÊMES gènes autorisés, sinon la comparaison serait biaisée
+    pool, gdeg = col_nodes[keep], graph.degree[graph.local_of[col_nodes[keep]]]
     conditions = {"real": real,
-                  "random": make_null_seeds("random", real, col_nodes, gdeg),
-                  "degree_matched": make_null_seeds("degree_matched", real, col_nodes, gdeg)}
+                  "random": make_null_seeds("random", real, pool, gdeg),
+                  "degree_matched": make_null_seeds("degree_matched", real, pool, gdeg)}
 
     # 2. Part de chaque signature dans les listes de référence
     print("Listes de référence :")
     sets = reference_sets(kg, col_nodes, args.target, literature)
     frac = pd.concat([pd.DataFrame({"condition": c, **{s: fractions(seeds, col_nodes, m) for s, m in sets.items()}})
                       for c, seeds in conditions.items()], ignore_index=True)
-    frac.to_csv(out / "signature_validation.csv", index=False)
+    frac.to_csv(out / f"signature_validation{tag}.csv", index=False)
     summary = (100 * frac.groupby("condition")[list(sets)].mean()).round(2)
     print(f"\n% moyen de la signature (k = {args.k}) dans chaque liste :")
     print(summary.loc[["real", "random", "degree_matched"]].to_string())
@@ -189,12 +197,12 @@ def main():
 
     # 4. Gènes les plus fréquents dans les signatures (pour la recherche bibliographique)
     tops = top_genes(X, col_nodes, kg, seeds_idx, sets)
-    tops.to_csv(out / "signature_top_genes.csv", index=False)
+    tops.to_csv(out / f"signature_top_genes{tag}.csv", index=False)
     print("\nGènes les plus fréquents dans les signatures :")
     print(tops.head(15).to_string(index=False))
 
-    plot(frac, rank_df, rho, out / "signature_validation.png")
-    print(f"\nFigure : {(out / 'signature_validation.png').resolve()}")
+    plot(frac, rank_df, rho, out / f"signature_validation{tag}.png")
+    print(f"\nFigure : {(out / f'signature_validation{tag}.png').resolve()}")
 
 
 if __name__ == "__main__":

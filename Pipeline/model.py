@@ -31,21 +31,26 @@ DEFAULT_PPR_RELATIONS = ("protein_protein", "disease_protein")
 # 1. Signature génique
 # --------------------------------------------------------------------------
 class SignatureExtractor:
-    """Pour chaque patiente, les k gènes dont l'expression s'écarte le plus de la cohorte."""
-
-    def __init__(self, k: int = 100, mode: str = "abs"):
+    def __init__(self, k: int = 100, mode: str = "abs", min_expr: float = 0.0):
+        """min_expr : quantile (entre 0 et 1) de l'expression moyenne des gènes. Les gènes dont la
+        moyenne est sous ce quantile ne peuvent pas entrer dans la signature (0 = aucun filtre).
+        Raison : les gènes faiblement exprimés ont une distribution asymétrique (presque toujours
+        au plancher, parfois un pic) qui leur donne des z-scores extrêmes chez quelques patientes."""
         assert mode in ("abs", "up", "down")
-        self.k, self.mode = k, mode
+        assert 0.0 <= min_expr < 1.0
+        self.k, self.mode, self.min_expr = k, mode, min_expr
 
     def fit(self, X: np.ndarray):
         _, self.mean_, self.std_ = zscore(X)
+        self.keep_ = self.mean_ >= np.quantile(self.mean_, self.min_expr) if self.min_expr > 0 \
+            else np.ones(X.shape[1], dtype=bool)
         return self
 
     def transform(self, X: np.ndarray) -> np.ndarray:
         Z, _, _ = zscore(X, self.mean_, self.std_)
         score = {"abs": np.abs(Z), "up": Z, "down": -Z}[self.mode]
+        score = np.where(self.keep_, score, -np.inf)  # gènes filtrés : jamais sélectionnés
         return top_k_indices(score, self.k)  # (n_patients, k) indices de colonnes
-
 
 # --------------------------------------------------------------------------
 # 2. Diffusion dans le graphe
@@ -230,9 +235,9 @@ class PatientToDrugModel:
                  sig_mode: str = "abs", alpha: float = 0.15, top_n: int = 10,
                  degree_correct: bool | str = True, emb_mode: str = "mix", rel: np.ndarray | None = None,
                  n_null: int = 200, seed: int = 0, anchor: str = "none", lam: float = 0.5,
-                 anchor_node: str = BREAST_NODE, subtype_nodes: dict | None = None):
+                 anchor_node: str = BREAST_NODE, subtype_nodes: dict | None = None, min_expr: float = 0.0):
         self.kg, self.graph, self.col_nodes = kg, graph, np.asarray(col_nodes)
-        self.extractor = SignatureExtractor(k, sig_mode)
+        self.extractor = SignatureExtractor(k, sig_mode, min_expr)
         self.alpha, self.top_n = alpha, top_n
         self.degree_mode = _degree_mode(degree_correct)
         self.emb_mode, self.rel = emb_mode, rel
