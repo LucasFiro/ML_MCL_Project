@@ -50,8 +50,20 @@ def hit_rate(scores: np.ndarray, target_pos: np.ndarray, ks=(3, 5, 10)) -> dict:
     return out
 
 
-def drug_ranks(scores: np.ndarray, ref_pos: np.ndarray, ks=(10, 50, 100)) -> dict:
-    """Median rank (1 = best) of the reference drugs, and mean recall@k over patients."""
+def indicated_drugs(kg: KnowledgeGraph, drug_nodes: np.ndarray, relation: str = "indication") -> np.ndarray:
+    """Positions (in the drug score columns) of drugs with at least one `relation` edge to ANY disease."""
+    with_ind = np.unique(known_pairs(kg, relation)[:, 0])
+    return np.where(np.isin(drug_nodes, with_ind))[0]
+
+
+def drug_ranks(scores: np.ndarray, ref_pos: np.ndarray, ks=(10, 50, 100), pool: np.ndarray | None = None) -> dict:
+    """Median rank (1 = best) of the reference drugs, and mean recall@k over patients.
+
+    pool : positions of the drugs to rank among (e.g. indicated_drugs). None = all drugs.
+    """
+    if pool is not None:  # keep only the pool's columns; reference drugs re-indexed inside it
+        ref_pos = np.where(np.isin(pool, ref_pos))[0]
+        scores = scores[:, pool]
     if len(ref_pos) == 0:
         return {"median_rank": np.nan, **{f"recall@{k}": np.nan for k in ks}}
     ranks = (-scores).argsort(axis=1).argsort(axis=1)[:, ref_pos] + 1  # (patients, n_ref)
@@ -63,7 +75,8 @@ def drug_ranks(scores: np.ndarray, ref_pos: np.ndarray, ks=(10, 50, 100)) -> dic
 
 # Real signatures vs null controls
 def evaluate_vs_nulls(model, X: np.ndarray, target_pattern: str = "breast",
-                      null_kinds=("random", "degree_matched"), seed: int = 0, subtypes=None) -> pd.DataFrame:
+                      null_kinds=("random", "degree_matched"), seed: int = 0, subtypes=None,
+                      drug_pool: str = "all") -> pd.DataFrame:
     """One row per condition (real + null controls) with sub-goal 1 and sub-goal 2 metrics.
 
     `model` is a fitted model.PatientToDrugModel. `subtypes` is only needed for anchor='subtype'.
@@ -86,9 +99,13 @@ def evaluate_vs_nulls(model, X: np.ndarray, target_pattern: str = "breast",
         if ref is None:
             ref = reference_drugs(model.kg, model.graph.disease_nodes, tgt, pred["drug_nodes"])
             print(f"{len(ref)} reference drugs (indications of the target diseases)")
+            pool = None
+            if drug_pool == "indicated":  # rank only among drugs that treat at least one disease
+                pool = indicated_drugs(model.kg, pred["drug_nodes"])
+            print(f"drugs ranked: {len(pred['drug_nodes']) if pool is None else len(pool)} ({drug_pool})")
         rows.append({"condition": cond,
                      **hit_rate(pred["disease_scores"], tgt),
-                     **drug_ranks(pred["drug_scores"], ref)})
+                     **drug_ranks(pred["drug_scores"], ref, pool=pool)})
     return pd.DataFrame(rows).set_index("condition").round(3)
 
 

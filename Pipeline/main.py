@@ -11,6 +11,9 @@ Options utiles :
     --emb-mode genes|diseases|mix             pseudo-maladie (genes = méthode 2, sans PageRank)
     --rel auto|none                           auto = ligne 'indication' de w_rels trouvée par AUROC
     --target breast                           motif des maladies cibles (sous-objectif 1)
+    --min-expr 0.5                            exclut de la signature les gènes peu exprimés (quantile)
+    --seed-weight uniform|z                   z : gènes de départ du PageRank pondérés par |z|
+    --drug-pool all|indicated                 indicated : classer seulement parmi les médicaments avec une indication
 
 Variante ancrée (optionnelle, n'affecte pas la version d'origine) :
     --anchor breast|subtype|subtype_pred      part d'un vrai nœud maladie + écart propre à la patiente
@@ -51,6 +54,8 @@ def parse_args():
                    help="exclut de la signature les gènes dont l'expression moyenne est sous ce quantile")
     p.add_argument("--seed-weight", default="uniform", choices=["uniform", "z"],
                    help="z : chaque gène de départ pèse selon son |z| dans le PageRank")
+    p.add_argument("--drug-pool", default="all", choices=["all", "indicated"],
+                   help="indicated : classer les médicaments de référence seulement parmi ceux qui ont une indication")
     p.add_argument("--degree-correct", default="stationary", choices=DEGREE_MODES)
     p.add_argument("--emb-mode", default="mix", choices=["genes", "diseases", "mix"])
     p.add_argument("--rel", default="auto", choices=["auto", "none"],
@@ -185,7 +190,7 @@ def main():
 
     # ---- 4. Sous-objectifs 1 et 2 : réel vs contrôles nuls ----------------------
     print("\nÉvaluation (réel vs contrôles nuls) :")
-    ev = evaluate_vs_nulls(model, X, args.target, subtypes=subtypes)
+    ev = evaluate_vs_nulls(model, X, args.target, subtypes=subtypes, drug_pool=args.drug_pool)
     print(ev.to_string())
     ev.to_csv(out / "evaluation_vs_nulls.csv")
 
