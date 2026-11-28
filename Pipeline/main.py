@@ -47,6 +47,10 @@ def parse_args():
     p.add_argument("--mapping-csv", default=None, help="CSV (colonnes ensembl,symbol) au lieu de mygene")
     p.add_argument("--k", type=int, default=100, help="taille de la signature par patiente")
     p.add_argument("--top-n", type=int, default=10, help="nb de maladies gardées (3, 5, 10...)")
+    p.add_argument("--min-expr", type=float, default=0.0,
+                   help="exclut de la signature les gènes dont l'expression moyenne est sous ce quantile")
+    p.add_argument("--seed-weight", default="uniform", choices=["uniform", "z"],
+                   help="z : chaque gène de départ pèse selon son |z| dans le PageRank")
     p.add_argument("--degree-correct", default="stationary", choices=DEGREE_MODES)
     p.add_argument("--emb-mode", default="mix", choices=["genes", "diseases", "mix"])
     p.add_argument("--rel", default="auto", choices=["auto", "none"],
@@ -152,7 +156,7 @@ def main():
     def factory(**extra):
         return PatientToDrugModel(kg, graph, col_nodes, k=args.k, top_n=args.top_n,
                                   degree_correct=args.degree_correct, emb_mode=args.emb_mode, rel=rel,
-                                  **extra)
+                                  min_expr=args.min_expr, seed_weight=args.seed_weight, **extra)
 
     model = factory(**anchor_kw).fit(X)
     pred = model.predict(X, subtypes=subtypes)

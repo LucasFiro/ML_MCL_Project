@@ -69,10 +69,12 @@ def evaluate_vs_nulls(model, X: np.ndarray, target_pattern: str = "breast",
     `model` is a fitted model.PatientToDrugModel. `subtypes` is only needed for anchor='subtype'.
     """
     real = model.seeds(X)
-    gdeg = model.graph.degree[model.graph.local_of[model.col_nodes]]
+    # Contrôles tirés parmi les gènes autorisés dans la signature (filtre min_expr), sinon biais
+    pool = model.col_nodes[model.extractor.keep_]
+    gdeg = model.graph.degree[model.graph.local_of[pool]]
     conditions = {"real": real}
     for kind in null_kinds:
-        conditions[kind] = make_null_seeds(kind, real, model.col_nodes, gdeg, seed=seed)
+        conditions[kind] = make_null_seeds(kind, real, pool, gdeg, seed=seed)
 
     dis_names = model.kg.names(model.graph.disease_nodes)
     tgt = target_diseases(dis_names, target_pattern)

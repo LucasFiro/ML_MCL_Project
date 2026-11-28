@@ -31,6 +31,8 @@ DEFAULT_PPR_RELATIONS = ("protein_protein", "disease_protein")
 # 1. Signature génique
 # --------------------------------------------------------------------------
 class SignatureExtractor:
+    """Pour chaque patiente, les k gènes dont l'expression s'écarte le plus de la cohorte."""
+
     def __init__(self, k: int = 100, mode: str = "abs", min_expr: float = 0.0):
         """min_expr : quantile (entre 0 et 1) de l'expression moyenne des gènes. Les gènes dont la
         moyenne est sous ce quantile ne peuvent pas entrer dans la signature (0 = aucun filtre).
@@ -51,6 +53,12 @@ class SignatureExtractor:
         score = {"abs": np.abs(Z), "up": Z, "down": -Z}[self.mode]
         score = np.where(self.keep_, score, -np.inf)  # gènes filtrés : jamais sélectionnés
         return top_k_indices(score, self.k)  # (n_patients, k) indices de colonnes
+
+    def weights(self, X: np.ndarray, idx: np.ndarray) -> np.ndarray:
+        """|z| de chaque gène sélectionné (même forme que idx) : son « poids » dans la signature."""
+        Z, _, _ = zscore(X, self.mean_, self.std_)
+        return np.abs(np.take_along_axis(Z, idx, axis=1))
+
 
 # --------------------------------------------------------------------------
 # 2. Diffusion dans le graphe
@@ -94,13 +102,16 @@ def _degree_mode(degree_correct) -> str:
 
 
 def personalized_pagerank(graph: PPRGraph, seed_nodes: list, alpha: float = 0.15,
-                          n_iter: int = 40, batch: int = 64, degree_correct: bool | str = True) -> np.ndarray:
+                          n_iter: int = 40, batch: int = 64, degree_correct: bool | str = True,
+                          seed_weights: list | None = None) -> np.ndarray:
     """Scores de chaque maladie pour chaque patiente. seed_nodes : liste d'arrays d'indices GLOBAUX.
 
     degree_correct=True / 'stationary' divise par la masse stationnaire (~degré) : le score devient
     un *enrichissement* et non plus le simple reflet de la connectivité (cf. diapo 6).
     'none' (ou False) renvoie la masse brute. 'null_z' se gère dans PatientToDrugModel
     (il faut un contrôle nul) : ici il revient à 'none'.
+    seed_weights : liste (une par patiente) de poids positifs alignés sur seed_nodes. Le point de
+    départ du PageRank est alors réparti selon ces poids au lieu d'être uniforme (None = uniforme).
     """
     degree_correct = _degree_mode(degree_correct) == "stationary"
     n_nodes = graph.A.shape[0]
@@ -110,9 +121,10 @@ def personalized_pagerank(graph: PPRGraph, seed_nodes: list, alpha: float = 0.15
         S = np.zeros((n_nodes, len(chunk)), dtype=np.float32)
         for j, nodes in enumerate(chunk):
             loc = graph.local_of[np.asarray(nodes)]
-            loc = loc[loc >= 0]
-            if len(loc):
-                S[loc, j] = 1.0 / len(loc)
+            w = np.ones(len(loc)) if seed_weights is None else np.asarray(seed_weights[s + j], dtype=float)
+            ok = loc >= 0                     # gènes absents du graphe de diffusion : ignorés
+            if ok.any():
+                np.add.at(S[:, j], loc[ok], w[ok] / w[ok].sum())
         P = S.copy()
         for _ in range(n_iter):
             P = (1 - alpha) * (graph.A @ P) + alpha * S
@@ -235,7 +247,8 @@ class PatientToDrugModel:
                  sig_mode: str = "abs", alpha: float = 0.15, top_n: int = 10,
                  degree_correct: bool | str = True, emb_mode: str = "mix", rel: np.ndarray | None = None,
                  n_null: int = 200, seed: int = 0, anchor: str = "none", lam: float = 0.5,
-                 anchor_node: str = BREAST_NODE, subtype_nodes: dict | None = None, min_expr: float = 0.0):
+                 anchor_node: str = BREAST_NODE, subtype_nodes: dict | None = None, min_expr: float = 0.0,
+                 seed_weight: str = "uniform"):
         self.kg, self.graph, self.col_nodes = kg, graph, np.asarray(col_nodes)
         self.extractor = SignatureExtractor(k, sig_mode, min_expr)
         self.alpha, self.top_n = alpha, top_n
@@ -245,6 +258,8 @@ class PatientToDrugModel:
         assert anchor in ANCHOR_MODES, f"anchor doit être dans {ANCHOR_MODES}"
         self.anchor, self.lam = anchor, lam
         self.anchor_node, self.subtype_nodes = anchor_node, subtype_nodes
+        assert seed_weight in ("uniform", "z"), "seed_weight doit être 'uniform' ou 'z'"
+        self.seed_weight = seed_weight  # 'z' : chaque gène de départ pèse selon son |z| dans le PageRank
 
     def fit(self, X: np.ndarray, X_ref: np.ndarray | None = None):
         """X_ref : matrice de référence pour les z-scores (ex. tissu normal, même colonnes que X).
@@ -262,7 +277,7 @@ class PatientToDrugModel:
     def _fit_center(self, X: np.ndarray):
         """Moyenne des pseudo-maladies de la cohorte (X) et norme moyenne de l'écart à cette moyenne."""
         seeds = self.seeds(X)
-        base = pseudo_disease_embedding(self.kg, self.graph, seeds, self.disease_scores(seeds),
+        base = pseudo_disease_embedding(self.kg, self.graph, seeds, self.disease_scores(seeds, self.seed_weights(X)),
                                         self.emb_mode, self.top_n)
         self.center_ = base.mean(axis=0)
         self.scale_ = float(np.linalg.norm(base - self.center_, axis=1).mean()) + 1e-12
@@ -272,9 +287,12 @@ class PatientToDrugModel:
         rng = np.random.default_rng(self.seed)
         real = self.seeds(X)
         pick = rng.choice(len(real), min(self.n_null, len(real)), replace=False)
-        gdeg = self.graph.degree[self.graph.local_of[self.col_nodes]]
-        null = make_null_seeds("degree_matched", [real[i] for i in pick], self.col_nodes, gdeg, seed=self.seed)
-        raw = personalized_pagerank(self.graph, null, self.alpha, degree_correct="none")
+        pool = self.col_nodes[self.extractor.keep_]  # mêmes gènes autorisés que la vraie signature
+        gdeg = self.graph.degree[self.graph.local_of[pool]]
+        null = make_null_seeds("degree_matched", [real[i] for i in pick], pool, gdeg, seed=self.seed)
+        w = self.seed_weights(X)
+        raw = personalized_pagerank(self.graph, null, self.alpha, degree_correct="none",
+                                    seed_weights=None if w is None else [w[i] for i in pick])
         self.null_mean_ = raw.mean(axis=0)
         self.null_std_ = raw.std(axis=0) + 1e-12
 
@@ -282,16 +300,24 @@ class PatientToDrugModel:
         """Signature de chaque patiente, sous forme d'indices globaux de nœuds."""
         return [self.col_nodes[row] for row in self.extractor.transform(X)]
 
-    def disease_scores(self, seeds: list) -> np.ndarray:
+    def seed_weights(self, X: np.ndarray) -> list | None:
+        """Poids |z| des gènes de chaque signature (None si seed_weight == 'uniform')."""
+        if self.seed_weight == "uniform":
+            return None
+        return list(self.extractor.weights(X, self.extractor.transform(X)))
+
+    def disease_scores(self, seeds: list, weights: list | None = None) -> np.ndarray:
         if self.degree_mode == "null_z":
-            raw = personalized_pagerank(self.graph, seeds, self.alpha, degree_correct="none")
+            raw = personalized_pagerank(self.graph, seeds, self.alpha, degree_correct="none", seed_weights=weights)
             return (raw - self.null_mean_) / self.null_std_
-        return personalized_pagerank(self.graph, seeds, self.alpha, degree_correct=self.degree_mode)
-    
+        return personalized_pagerank(self.graph, seeds, self.alpha, degree_correct=self.degree_mode,
+                                     seed_weights=weights)
+
     def predict(self, X: np.ndarray, seeds: list | None = None, subtypes=None) -> dict:
         """subtypes : un sous-type par patiente, utilisé seulement si anchor == 'subtype'."""
         seeds = self.seeds(X) if seeds is None else seeds
-        dis = self.disease_scores(seeds)
+        # Contrôles (seeds fournis) : mêmes poids que la vraie signature, posés sur d'autres gènes
+        dis = self.disease_scores(seeds, self.seed_weights(X))
         pseudo = pseudo_disease_embedding(self.kg, self.graph, seeds, dis, self.emb_mode, self.top_n)
         if self.anchor != "none":
             if self.anchor == "subtype" and subtypes is None:
