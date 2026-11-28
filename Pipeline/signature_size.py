@@ -48,15 +48,17 @@ def classifier():
         Cs=CS, cv=3, class_weight="balanced", scoring="balanced_accuracy", max_iter=2000))
 
 
-def signature_features(Z: np.ndarray, k: int):
-    """Matrices binaire et pondérée (z-score) des k gènes les plus atypiques de chaque patiente."""
-    idx = top_k_indices(np.abs(Z), k)
+def signature_features(Z: np.ndarray, k: int, keep: np.ndarray | None = None):
+    """Matrices binaire et pondérée (z-score) des k gènes les plus atypiques de chaque patiente.
+    keep : masque des gènes autorisés (filtre d'expression) ; None = tous."""
+    score = np.abs(Z) if keep is None else np.where(keep, np.abs(Z), -np.inf)
+    idx = top_k_indices(score, k)
     B = np.zeros_like(Z, dtype=np.float32)
     np.put_along_axis(B, idx, 1.0, axis=1)
     return B, B * Z
 
 
-def run(X, labels, ks, n_splits=5, seed=0, graph_ks=(), kg=None, graph=None, col_nodes=None):
+def run(X, labels, ks, n_splits=5, seed=0, graph_ks=(), kg=None, graph=None, col_nodes=None, min_expr=0.0):
     skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
     rows = []
 
@@ -69,13 +71,14 @@ def run(X, labels, ks, n_splits=5, seed=0, graph_ks=(), kg=None, graph=None, col
     for fold, (tr, te) in enumerate(skf.split(X, labels)):
         _, mean, std = zscore(X[tr])            # statistiques apprises sur l'entraînement seulement
         Z, _, _ = zscore(X, mean, std)
+        keep = mean >= np.quantile(mean, min_expr) if min_expr > 0 else None  # filtre appris sur l'entraînement
         score("raw_expression", X.shape[1], X, tr, te, fold)
         for k in ks:
-            B, W = signature_features(Z, k)
+            B, W = signature_features(Z, k, keep)
             score("signature_binary", k, B, tr, te, fold)
             score("signature_weighted", k, W, tr, te, fold)
         for k in graph_ks:
-            model = PatientToDrugModel(kg, graph, col_nodes, k=k).fit(X[tr])
+            model = PatientToDrugModel(kg, graph, col_nodes, k=k, min_expr=min_expr).fit(X[tr])
             score("graph", k, _features(model.disease_scores(model.seeds(X))), tr, te, fold)
         print(f"  pli {fold + 1}/{n_splits} terminé")
     return pd.DataFrame(rows)
@@ -116,10 +119,13 @@ def main():
     p.add_argument("--graph", action="store_true", help="ajoute signature -> graphe (PageRank, plus long)")
     p.add_argument("--graph-ks", type=int, nargs="+", default=[25, 50, 100, 200, 500])
     p.add_argument("--n-splits", type=int, default=5)
+    p.add_argument("--min-expr", type=float, default=0.0,
+                   help="exclut de la signature les gènes dont l'expression moyenne est sous ce quantile")
     p.add_argument("--out", default="results")
     args = p.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    tag = f"_minexpr{args.min_expr:g}" if args.min_expr > 0 else ""  # ne pas écraser les sorties sans filtre
 
     X, labels, _, kg, col_nodes, _ = load_inputs(args, out)
     ks = [k for k in args.ks if k < X.shape[1]]
@@ -128,9 +134,10 @@ def main():
         graph = build_ppr_graph(kg, DEFAULT_PPR_RELATIONS)
         graph_ks = [k for k in args.graph_ks if k < X.shape[1]]
 
-    res = run(X, labels, ks, args.n_splits, graph_ks=graph_ks, kg=kg, graph=graph, col_nodes=col_nodes)
-    res.to_csv(out / "signature_size.csv", index=False)
-    plot(res, len(np.unique(labels)), out / "signature_size.png")
+    res = run(X, labels, ks, args.n_splits, graph_ks=graph_ks, kg=kg, graph=graph, col_nodes=col_nodes,
+              min_expr=args.min_expr)
+    res.to_csv(out / f"signature_size{tag}.csv", index=False)
+    plot(res, len(np.unique(labels)), out / f"signature_size{tag}.png")
 
     pd.set_option("display.width", 200)
     table = res.pivot_table(index="k", columns="condition", values="balanced_accuracy").round(3)
@@ -138,7 +145,7 @@ def main():
     print(table.to_string())
     print("\nC choisi (médiane sur les plis) :")
     print(res.pivot_table(index="k", columns="condition", values="C", aggfunc="median").to_string())
-    print(f"\nFigure : {(out / 'signature_size.png').resolve()}")
+    print(f"\nFigure : {(out / f'signature_size{tag}.png').resolve()}")
 
 
 if __name__ == "__main__":
