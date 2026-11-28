@@ -39,7 +39,7 @@ from main import load_inputs  # noqa: E402
 from model import DEFAULT_PPR_RELATIONS, PatientToDrugModel, build_ppr_graph  # noqa: E402
 from tools import top_k_indices, zscore  # noqa: E402
 
-CS = np.logspace(-3, 1, 5)  # forces de régularisation testées dans le pli d'entraînement
+CS = np.logspace(-3, 2, 6)  # forces de régularisation testées dans le pli d'entraînement
 warnings.filterwarnings("ignore", category=FutureWarning)  # annonces de changements de sklearn, sans effet ici
 
 
