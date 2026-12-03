@@ -241,3 +241,40 @@ def make_synthetic(n_patients=200, n_genes=600, dim=32, seed=0):
     meta = pd.DataFrame({PAM50: labels}, index=idx)
     expected = {st: [n for n in drug_names if f"_{st}_" in n] for st in subtypes}
     return X, meta, kg, expected
+
+# ==========================================================================
+# AMÉLIORATIONS (ajout) : repérer le tissu normal
+# ==========================================================================
+def sample_kind(index, meta: pd.DataFrame | None = None) -> np.ndarray:
+    """'tumor' / 'normal' / 'unknown' pour chaque échantillon.
+
+    Cherche d'abord une colonne de métadonnées TCGA (shortLetterCode, sample_type, definition),
+    sinon lit le code échantillon du barcode (TCGA-XX-XXXX-<01..09 = tumeur, 10..19 = normal>)."""
+    index = pd.Index(index).astype(str)
+    if meta is not None:
+        for col in ("shortLetterCode", "sample_type", "definition"):
+            if col in meta.columns:
+                v = meta.reindex(index)[col].astype(str).str.lower().str.strip()
+                is_norm = v.str.contains("normal") | v.isin(["nt", "nb"])
+                unknown = v.isin(["nan", "none", ""])
+                return np.where(is_norm, "normal", np.where(unknown, "unknown", "tumor"))
+    code = pd.to_numeric(index.str.extract(r"^TCGA-\w{2}-\w{4}-(\d{2})")[0], errors="coerce")
+    return np.where(code.between(10, 19), "normal", np.where(code.between(1, 9), "tumor", "unknown"))
+
+
+def make_synthetic_with_normals(n_normals: int = 40, seed: int = 1):
+    """make_synthetic() + des échantillons de tissu normal (pour tester --zref normal).
+
+    Comme dans TCGAbiolinks, ils portent le PAM50 d'une patiente (colonne sample_type pour les repérer).
+    Les tumeurs sont identiques à make_synthetic()."""
+    X, meta, kg, expected = make_synthetic()
+    rng = make_rng(seed)
+    module_genes = np.arange(5 * 80)  # gènes des modules de sous-type dans make_synthetic
+    Xn = rng.normal(size=(n_normals, X.shape[1]))
+    Xn[:, module_genes] -= 0.6
+    nidx = [f"N{i:04d}" for i in range(n_normals)]
+    X = pd.concat([X, pd.DataFrame(Xn, index=nidx, columns=X.columns)])
+    meta = meta.assign(sample_type="Primary Tumor")
+    meta = pd.concat([meta, pd.DataFrame({PAM50: rng.choice(meta[PAM50].to_numpy(), n_normals),
+                                          "sample_type": "Solid Tissue Normal"}, index=nidx)])
+    return X, meta, kg, expected

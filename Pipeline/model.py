@@ -328,3 +328,57 @@ class PatientToDrugModel:
         drugs, drug_nodes = score_drugs(self.kg, pseudo, self.rel)
         return {"seeds": seeds, "disease_scores": dis, "pseudo": pseudo,
                 "drug_scores": drugs, "drug_nodes": drug_nodes}
+
+# ==========================================================================
+# AMÉLIORATIONS (ajout) : classe dérivée, la classe d'origine n'est pas modifiée
+# ==========================================================================
+DRUG_CORRECT_MODES = ("none", "null_z")
+
+
+class ImprovedPatientToDrugModel(PatientToDrugModel):
+    """PatientToDrugModel + trois options (défauts = comportement d'origine) :
+
+    X_ref              référence FIXE des z-scores (ex. tissu normal). Utilisée par fit() quand on
+                       ne lui en passe pas, donc aussi dans cross_validation.cross_validate.
+    min_disease_genes  les maladies reliées à moins de n gènes ne peuvent plus être en tête
+                       (après correction de degré, 1 gène touché suffit à propulser une maladie de degré 1).
+    drug_correct       'null_z' : score de chaque médicament z-scoré contre de VRAIES maladies tirées au
+                       hasard -> retire les médicaments « hubs » qui sortent haut pour n'importe quelle maladie.
+    (sig_mode et alpha existent déjà dans PatientToDrugModel.)
+    """
+
+    def __init__(self, *args, X_ref: np.ndarray | None = None, min_disease_genes: int = 0,
+                 drug_correct: str = "none", n_drug_null: int = 2000, **kwargs):
+        super().__init__(*args, **kwargs)
+        assert drug_correct in DRUG_CORRECT_MODES, f"drug_correct doit être dans {DRUG_CORRECT_MODES}"
+        self.X_ref, self.min_disease_genes = X_ref, min_disease_genes
+        self.drug_correct, self.n_drug_null = drug_correct, n_drug_null
+
+    def fit(self, X: np.ndarray, X_ref: np.ndarray | None = None):
+        # Avant super().fit : _fit_null / _fit_center appellent déjà disease_scores (donc le masque)
+        self.disease_ok_ = self.graph.degree[self.graph.disease_local] >= self.min_disease_genes
+        if self.drug_correct == "null_z":
+            self._fit_drug_null()
+        return super().fit(X, self.X_ref if X_ref is None else X_ref)
+
+    def _fit_drug_null(self):
+        rng = np.random.default_rng(self.seed)
+        dis = self.graph.disease_nodes
+        pick = rng.choice(dis, min(self.n_drug_null, len(dis)), replace=False)
+        S, _ = score_drugs(self.kg, _unit(self.kg.embed(pick)), self.rel)
+        self.drug_mean_ = S.mean(axis=0)
+        self.drug_std_ = S.std(axis=0) + 1e-12
+
+    def disease_scores(self, seeds: list, weights: list | None = None) -> np.ndarray:
+        dis = super().disease_scores(seeds, weights)
+        ok = getattr(self, "disease_ok_", None)
+        if ok is None or ok.all():
+            return dis
+        # maladies exclues : ramenées au minimum de la ligne, donc jamais en tête
+        return np.where(ok[None, :], dis, dis.min(axis=1, keepdims=True))
+
+    def predict(self, X: np.ndarray, seeds: list | None = None, subtypes=None) -> dict:
+        out = super().predict(X, seeds=seeds, subtypes=subtypes)
+        if self.drug_correct == "null_z":
+            out["drug_scores"] = (out["drug_scores"] - self.drug_mean_) / self.drug_std_
+        return out
