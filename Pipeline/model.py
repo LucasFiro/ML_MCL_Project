@@ -1,78 +1,152 @@
-"""Modèle patient -> maladies -> médicaments, construit autour du graphe TxGNN.
+"""
+Patient -> diseases -> drugs model, built around the TxGNN graph.
 
-Pipeline (cf. diapo 5) :
-  1. SignatureExtractor      : top-k gènes les plus atypiques de chaque patiente
-  2. personalized_pagerank   : diffusion de ces gènes vers les nœuds "maladie"   (méthode 1)
-  3. pseudo_disease_embedding: embedding 512-d d'une "pseudo-maladie"             (méthode 2)
-  4. score_drugs             : score médicament = décodeur de type DistMult
+Pipeline (slide 5):
+  1. SignatureExtractor      : top-k most atypical genes of every patient
+  2. personalized_pagerank   : diffusion of these genes to the disease nodes     (method 1)
+  3. pseudo_disease_embedding: 512-d embedding of a "pseudo-disease"            (method 2)
+  4. score_drugs             : drug score = DistMult-like decoder
+     (indication_vector finds the 'indication' relation vector in the TxGNN weights)
 
-Variante « ancrée » (optionnelle, anchor != 'none') : au lieu d'utiliser directement la
-pseudo-maladie, on part d'un VRAI nœud maladie connu (ex. 'breast cancer') et on le déplace
-selon l'écart propre à la patiente :
-    h_patiente = unit(h_ancre) + lam * (pseudo - moyenne_cohorte) / norme_moyenne_écart
+PatientToDrugModel chains these steps (original version). ImprovedPatientToDrugModel adds
+optional settings; with its default values it behaves exactly like the original.
+
+Anchored variant (optional, anchor != 'none'): instead of using the pseudo-disease directly,
+start from a REAL disease node (e.g. 'breast cancer') and move it with the patient's deviation:
+    h_patient = unit(h_anchor) + lam * (pseudo - cohort_mean) / mean_deviation_norm
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 import numpy as np
+import pandas as pd
 from scipy import sparse
+from sklearn.metrics import roc_auc_score
 
 from load_data import DISEASE, DRUG, KnowledgeGraph
-from tools import top_k_indices, zscore
+from tools import top_k_indices, unit, zscore
 
-# ⚠️ À vérifier avec : kg.edges["relation"].unique()
-# On diffuse uniquement via gène-gène et gène-maladie : les arêtes médicament-maladie
-# (indication...) doivent rester HORS de la diffusion, sinon on triche.
+# ⚠️ Check with: kg.edges["relation"].unique()
+# Diffusion only through gene-gene and gene-disease edges: drug-disease edges
+# (indication...) must stay OUT of the diffusion, otherwise we cheat.
 DEFAULT_PPR_RELATIONS = ("protein_protein", "disease_protein")
 
 
-# --------------------------------------------------------------------------
-# 1. Signature génique
-# --------------------------------------------------------------------------
+#############################
+#------------ 1. Gene signature --------------------#
+#############################
 class SignatureExtractor:
-    """Pour chaque patiente, les k gènes dont l'expression s'écarte le plus de la cohorte."""
+    """
+    Gene signature of every patient: the k genes that differ the most from the reference.
+    ---
+    Input:
+    - k (type:int): Signature size
+    - mode (type:str): 'abs' (|z|), 'up' (over-expressed) or 'down' (under-expressed)
+    - min_expr (type:float): Quantile of mean expression under which genes are excluded (0 = none)
+    ---
+    Output:
+    - None
+    """
 
     def __init__(self, k: int = 100, mode: str = "abs", min_expr: float = 0.0):
-        """min_expr : quantile (entre 0 et 1) de l'expression moyenne des gènes. Les gènes dont la
-        moyenne est sous ce quantile ne peuvent pas entrer dans la signature (0 = aucun filtre).
-        Raison : les gènes faiblement exprimés ont une distribution asymétrique (presque toujours
-        au plancher, parfois un pic) qui leur donne des z-scores extrêmes chez quelques patientes."""
+        """
+        Store the settings. Lowly expressed genes have skewed distributions that give them
+    extreme z-scores in a few patients: min_expr can exclude them.
+        ---
+        Input:
+        - k (type:int): Signature size
+        - mode (type:str): 'abs', 'up' or 'down'
+        - min_expr (type:float): Expression quantile in [0, 1) under which genes are excluded
+        ---
+        Output:
+        - None
+        """
         assert mode in ("abs", "up", "down")
         assert 0.0 <= min_expr < 1.0
         self.k, self.mode, self.min_expr = k, mode, min_expr
 
     def fit(self, X: np.ndarray):
+        """
+        Learn the reference mean / std of every gene and the genes allowed in the signature.
+        ---
+        Input:
+        - X (type:numpy.ndarray): Reference matrix (samples x genes)
+        ---
+        Output:
+        - self(type:SignatureExtractor): The fitted extractor
+        """
         _, self.mean_, self.std_ = zscore(X)
         self.keep_ = self.mean_ >= np.quantile(self.mean_, self.min_expr) if self.min_expr > 0 \
             else np.ones(X.shape[1], dtype=bool)
         return self
 
     def transform(self, X: np.ndarray) -> np.ndarray:
+        """
+        Column indices of the k most atypical genes of every patient.
+        ---
+        Input:
+        - X (type:numpy.ndarray): Expression matrix (patients x genes)
+        ---
+        Output:
+        - idx(type:numpy.ndarray): Matrix (patients x k) of column indices
+        """
         Z, _, _ = zscore(X, self.mean_, self.std_)
         score = {"abs": np.abs(Z), "up": Z, "down": -Z}[self.mode]
-        score = np.where(self.keep_, score, -np.inf)  # gènes filtrés : jamais sélectionnés
-        return top_k_indices(score, self.k)  # (n_patients, k) indices de colonnes
+        score = np.where(self.keep_, score, -np.inf)  # filtered genes: never selected
+        return top_k_indices(score, self.k)  # (n_patients, k) column indices
 
     def weights(self, X: np.ndarray, idx: np.ndarray) -> np.ndarray:
-        """|z| de chaque gène sélectionné (même forme que idx) : son « poids » dans la signature."""
+        """
+        |z| of every selected gene: its weight in the signature.
+        ---
+        Input:
+        - X (type:numpy.ndarray): Expression matrix (patients x genes)
+        - idx (type:numpy.ndarray): Selected column indices (output of transform)
+        ---
+        Output:
+        - w(type:numpy.ndarray): Matrix of |z|, same shape as idx
+        """
         Z, _, _ = zscore(X, self.mean_, self.std_)
         return np.abs(np.take_along_axis(Z, idx, axis=1))
 
 
-# --------------------------------------------------------------------------
-# 2. Diffusion dans le graphe
-# --------------------------------------------------------------------------
+#############################
+#------------ 2. Diffusion in the graph --------------------#
+#############################
 @dataclass
 class PPRGraph:
-    A: sparse.csr_matrix       # matrice de transition (stochastique par colonne)
-    local_of: np.ndarray       # indice global -> indice local (-1 si absent)
-    disease_local: np.ndarray  # indices locaux des nœuds maladie
-    disease_nodes: np.ndarray  # indices globaux correspondants
-    degree: np.ndarray         # degré de chaque nœud local
+    """
+    Graph used by the personalized PageRank (gene-gene and gene-disease edges only).
+    ---
+    Input:
+    - A (type:scipy.sparse.csr_matrix): Column-stochastic transition matrix
+    - local_of (type:numpy.ndarray): Global index -> local index (-1 if absent)
+    - disease_local (type:numpy.ndarray): Local indices of the disease nodes
+    - disease_nodes (type:numpy.ndarray): Matching global indices
+    - degree (type:numpy.ndarray): Degree of every local node
+    ---
+    Output:
+    - None
+    """
+    A: sparse.csr_matrix       # transition matrix (column-stochastic)
+    local_of: np.ndarray       # global index -> local index (-1 if absent)
+    disease_local: np.ndarray  # local indices of the disease nodes
+    disease_nodes: np.ndarray  # matching global indices
+    degree: np.ndarray         # degree of every local node
 
 
 def build_ppr_graph(kg: KnowledgeGraph, relations=DEFAULT_PPR_RELATIONS) -> PPRGraph:
+    """
+    Build the undirected diffusion graph from the chosen relations.
+    ---
+    Input:
+    - kg (type:KnowledgeGraph): Knowledge graph
+    - relations (type:tuple): Relations kept for the diffusion
+    ---
+    Output:
+    - graph(type:PPRGraph): Diffusion graph
+    """
     e = kg.edges[kg.edges["relation"].isin(relations)]
     if e.empty:
         raise ValueError(f"Aucune arête pour {relations}. Relations dispo : {kg.edges['relation'].unique()}")
@@ -82,7 +156,7 @@ def build_ppr_graph(kg: KnowledgeGraph, relations=DEFAULT_PPR_RELATIONS) -> PPRG
     x, y = local_of[e["x_index"].to_numpy()], local_of[e["y_index"].to_numpy()]
     n = len(used)
     adj = sparse.coo_matrix((np.ones(len(x), dtype=np.float32), (x, y)), shape=(n, n)).tocsr()
-    adj = adj.maximum(adj.T)          # graphe non orienté
+    adj = adj.maximum(adj.T)          # undirected graph
     adj.data[:] = 1.0
     deg = np.asarray(adj.sum(axis=0)).ravel()
     A = (adj @ sparse.diags(1.0 / np.maximum(deg, 1.0))).tocsr().astype(np.float32)
@@ -94,7 +168,15 @@ DEGREE_MODES = ("none", "stationary", "null_z")
 
 
 def _degree_mode(degree_correct) -> str:
-    """Accepte l'ancien booléen (True -> 'stationary', False -> 'none') ou un nom de mode."""
+    """
+    Accept the old boolean (True -> 'stationary', False -> 'none') or a mode name.
+    ---
+    Input:
+    - degree_correct (type:bool or str): Degree correction setting
+    ---
+    Output:
+    - mode(type:str): 'none', 'stationary' or 'null_z'
+    """
     if isinstance(degree_correct, bool):
         return "stationary" if degree_correct else "none"
     assert degree_correct in DEGREE_MODES, f"degree_correct doit être dans {DEGREE_MODES}"
@@ -104,14 +186,21 @@ def _degree_mode(degree_correct) -> str:
 def personalized_pagerank(graph: PPRGraph, seed_nodes: list, alpha: float = 0.15,
                           n_iter: int = 40, batch: int = 64, degree_correct: bool | str = True,
                           seed_weights: list | None = None) -> np.ndarray:
-    """Scores de chaque maladie pour chaque patiente. seed_nodes : liste d'arrays d'indices GLOBAUX.
-
-    degree_correct=True / 'stationary' divise par la masse stationnaire (~degré) : le score devient
-    un *enrichissement* et non plus le simple reflet de la connectivité (cf. diapo 6).
-    'none' (ou False) renvoie la masse brute. 'null_z' se gère dans PatientToDrugModel
-    (il faut un contrôle nul) : ici il revient à 'none'.
-    seed_weights : liste (une par patiente) de poids positifs alignés sur seed_nodes. Le point de
-    départ du PageRank est alors réparti selon ces poids au lieu d'être uniforme (None = uniforme).
+    """
+    Score every disease for every patient by diffusing the signature genes in the graph.
+    'stationary' divides by the stationary mass (~degree): the score becomes an enrichment.
+    ---
+    Input:
+    - graph (type:PPRGraph): Diffusion graph
+    - seed_nodes (type:list): One array of GLOBAL gene indices per patient
+    - alpha (type:float): Restart probability
+    - n_iter (type:int): Number of power iterations
+    - batch (type:int): Patients processed together
+    - degree_correct (type:bool or str): Degree correction ('null_z' is handled by the model)
+    - seed_weights (type:list or None): One array of positive weights per patient (None = uniform)
+    ---
+    Output:
+    - scores(type:numpy.ndarray): Matrix (patients x diseases) of scores
     """
     degree_correct = _degree_mode(degree_correct) == "stationary"
     n_nodes = graph.A.shape[0]
@@ -122,7 +211,7 @@ def personalized_pagerank(graph: PPRGraph, seed_nodes: list, alpha: float = 0.15
         for j, nodes in enumerate(chunk):
             loc = graph.local_of[np.asarray(nodes)]
             w = np.ones(len(loc)) if seed_weights is None else np.asarray(seed_weights[s + j], dtype=float)
-            ok = loc >= 0                     # gènes absents du graphe de diffusion : ignorés
+            ok = loc >= 0                     # genes absent from the diffusion graph: ignored
             if ok.any():
                 np.add.at(S[:, j], loc[ok], w[ok] / w[ok].sum())
         P = S.copy()
@@ -135,39 +224,53 @@ def personalized_pagerank(graph: PPRGraph, seed_nodes: list, alpha: float = 0.15
     return out
 
 
-# --------------------------------------------------------------------------
-# 3. Pseudo-embedding de maladie  &  4. Score des médicaments
-# --------------------------------------------------------------------------
-def _unit(v: np.ndarray) -> np.ndarray:
-    return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-12)
-
-
+#############################
+#------------ 3. Pseudo-disease embedding & 4. Drug scores --------------------#
+#############################
 def pseudo_disease_embedding(kg: KnowledgeGraph, graph: PPRGraph, seed_nodes: list,
                              disease_scores: np.ndarray, mode: str = "mix",
                              top_n: int = 10, beta: float = 0.5) -> np.ndarray:
-    """Embedding d'une "pseudo-maladie" par patiente.
-
-    'genes'    : moyenne des embeddings des gènes de la signature
-    'diseases' : moyenne pondérée des embeddings des top_n maladies du PageRank
-    'mix'      : beta * genes + (1 - beta) * diseases   (chacun normalisé)
+    """
+    Embedding of a 'pseudo-disease' for every patient.
+    'genes': mean of the signature genes ; 'diseases': weighted mean of the top_n diseases ;
+    'mix': beta * genes + (1 - beta) * diseases (each normalised).
+    ---
+    Input:
+    - kg (type:KnowledgeGraph): Knowledge graph
+    - graph (type:PPRGraph): Diffusion graph
+    - seed_nodes (type:list): Signature of every patient (global indices)
+    - disease_scores (type:numpy.ndarray): Matrix (patients x diseases) from the PageRank
+    - mode (type:str): 'genes', 'diseases' or 'mix'
+    - top_n (type:int): Number of diseases averaged
+    - beta (type:float): Weight of the gene part in 'mix'
+    ---
+    Output:
+    - pseudo(type:numpy.ndarray): Matrix (patients x dim) of pseudo-disease embeddings
     """
     dim = next(iter(kg.emb.values())).shape[1]
     emb_dis = kg.embed(graph.disease_nodes)
     top = top_k_indices(disease_scores, top_n)
     out = np.zeros((len(seed_nodes), dim), dtype=np.float32)
     for i, nodes in enumerate(seed_nodes):
-        g = _unit(kg.embed(np.asarray(nodes)).mean(axis=0))
+        g = unit(kg.embed(np.asarray(nodes)).mean(axis=0))
         w = np.maximum(disease_scores[i, top[i]], 0) + 1e-12
-        d = _unit((emb_dis[top[i]] * (w / w.sum())[:, None]).sum(axis=0))
+        d = unit((emb_dis[top[i]] * (w / w.sum())[:, None]).sum(axis=0))
         out[i] = {"genes": g, "diseases": d, "mix": beta * g + (1 - beta) * d}[mode]
     return out
 
 
 def score_drugs(kg: KnowledgeGraph, pseudo: np.ndarray, rel: np.ndarray | None = None):
-    """Score DistMult : sum_k( h_drug[k] * rel[k] * h_disease[k] ).
-
-    rel = None -> produit scalaire simple. Pour utiliser le vrai vecteur de la relation
-    'indication' de TxGNN, passer kg.w_rels[i] (indice i à retrouver dans le code TxGNN).
+    """
+    DistMult score of every drug: sum_k(h_drug[k] * rel[k] * h_disease[k]).
+    ---
+    Input:
+    - kg (type:KnowledgeGraph): Knowledge graph
+    - pseudo (type:numpy.ndarray): Matrix (patients x dim) of (pseudo-)disease embeddings
+    - rel (type:numpy.ndarray or None): Relation vector ('indication'); None = plain dot product
+    ---
+    Output:
+    - scores(type:numpy.ndarray): Matrix (patients x drugs) of scores
+    - drug_nodes(type:numpy.ndarray): Global indices of the drugs (columns)
     """
     drug_nodes = kg.nodes_of_type(DRUG)
     D = kg.embed(drug_nodes)
@@ -175,19 +278,130 @@ def score_drugs(kg: KnowledgeGraph, pseudo: np.ndarray, rel: np.ndarray | None =
     return pseudo @ (D * r).T, drug_nodes
 
 
-# --------------------------------------------------------------------------
-# 3 bis. Pseudo-maladie ancrée sur un vrai nœud maladie (optionnel)
-# --------------------------------------------------------------------------
+#############################
+#------------ 4 bis. 'indication' relation vector in the TxGNN weights --------------------#
+#############################
+# TxGNN scores a (drug, disease) pair with DistMult:
+#     score = sum_k h_drug[k] * w_rel[k] * h_disease[k]
+# The checkpoint stores one w_rel vector per relation type, without saying which is which.
+# For each row we score the true 'indication' pairs of the graph against random pairs:
+# the row that separates them best (highest AUROC) is the 'indication' relation.
+# DistMult is symmetric: 'indication' and 'rev_indication' both work.
+def known_pairs(kg: KnowledgeGraph, relation: str = "indication") -> np.ndarray:
+    """
+    (drug, disease) pairs of GLOBAL indices linked by a relation in the graph.
+    ---
+    Input:
+    - kg (type:KnowledgeGraph): Knowledge graph
+    - relation (type:str): Relation name
+    ---
+    Output:
+    - pairs(type:numpy.ndarray): Array (n x 2) of (drug, disease) indices
+    """
+    e = kg.edges[kg.edges["relation"] == relation]
+    x, y = e["x_index"].to_numpy(), e["y_index"].to_numpy()
+    tx, ty = kg.node_type[x], kg.node_type[y]
+    fwd = (tx == DRUG) & (ty == DISEASE)
+    bwd = (tx == DISEASE) & (ty == DRUG)
+    pairs = np.vstack([np.c_[x[fwd], y[fwd]], np.c_[y[bwd], x[bwd]]])
+    pairs = np.unique(pairs, axis=0)
+    has_emb = kg.nodes["type_idx"].notna().to_numpy()  # only the nodes that have an embedding
+    return pairs[has_emb[pairs[:, 0]] & has_emb[pairs[:, 1]]]
+
+
+def find_relation_row(kg: KnowledgeGraph, relation: str = "indication", n_max: int = 5000,
+                      seed: int = 0) -> pd.DataFrame:
+    """
+    AUROC of every row of kg.w_rels (and of a plain dot product) on the pairs of a relation.
+    ---
+    Input:
+    - kg (type:KnowledgeGraph): Knowledge graph with w_rels
+    - relation (type:str): Relation to look for
+    - n_max (type:int): Maximum number of positive pairs
+    - seed (type:int): Random seed for the negative pairs
+    ---
+    Output:
+    - table(type:pandas.DataFrame): Rows sorted by AUROC: the first one is the best candidate
+    """
+    if kg.w_rels is None:
+        raise ValueError("kg.w_rels is None: load model.pt with load_kg() first.")
+    rng = np.random.default_rng(seed)
+    pos = known_pairs(kg, relation)
+    if len(pos) == 0:
+        raise ValueError(f"No '{relation}' edge found. Relations: {kg.edges['relation'].unique()}")
+    if len(pos) > n_max:
+        pos = pos[rng.choice(len(pos), n_max, replace=False)]
+
+    # Negatives: random (drug, disease) pairs that are not known positives
+    drugs, diseases = kg.nodes_of_type(DRUG), kg.nodes_of_type(DISEASE)
+    known = set(map(tuple, known_pairs(kg, relation)))
+    neg = []
+    while len(neg) < len(pos):
+        p = (rng.choice(drugs), rng.choice(diseases))
+        if p not in known:
+            neg.append(p)
+    neg = np.array(neg)
+
+    pairs = np.vstack([pos, neg])
+    labels = np.r_[np.ones(len(pos)), np.zeros(len(neg))]
+    h_drug = kg.embed(pairs[:, 0])
+    h_dis = kg.embed(pairs[:, 1])
+
+    rows = [{"row": "dot product (no w_rel)",
+             "auroc": roc_auc_score(labels, (h_drug * h_dis).sum(1))}]
+    for r, w in enumerate(np.asarray(kg.w_rels)):
+        rows.append({"row": r, "auroc": roc_auc_score(labels, (h_drug * w * h_dis).sum(1))})
+    out = pd.DataFrame(rows).sort_values("auroc", ascending=False).reset_index(drop=True)
+    print(f"{len(pos)} '{relation}' pairs vs {len(neg)} random pairs")
+    return out
+
+
+def indication_vector(kg: KnowledgeGraph, mode: str = "auto"):
+    """
+    Vector w_rel of the 'indication' relation (or None = plain dot product).
+    ---
+    Input:
+    - kg (type:KnowledgeGraph): Knowledge graph
+    - mode (type:str): 'auto' (search w_rels) or 'none'
+    ---
+    Output:
+    - rel(type:numpy.ndarray or None): Relation vector
+    """
+    if mode == "none" or kg.w_rels is None:
+        return None
+    try:
+        table = find_relation_row(kg, "indication")
+    except ValueError as e:
+        print(f"⚠️ {e} -> produit scalaire simple")
+        return None
+    print(table.head(4).to_string(index=False))
+    best = table[table["row"] != "dot product (no w_rel)"].iloc[0]
+    print(f"-> ligne {best['row']} de w_rels utilisée (AUROC {best['auroc']:.3f})")
+    return kg.w_rels[int(best["row"])]
+
+
+#############################
+#------------ 3 bis. Pseudo-disease anchored on a real disease node (optional) --------------------#
+#############################
 ANCHOR_MODES = ("none", "breast", "subtype")
 BREAST_NODE = "breast cancer"
-# Sous-types PAM50 dont le nœud TxGNN donne des médicaments cohérents. Les autres retombent
-# sur BREAST_NODE : dans TxGNN, 'luminal A' et 'luminal B' ont des embeddings identiques, et
-# 'basal-like' classe le tamoxifène en tête (incohérent : les basal sont en général ER-).
+# PAM50 subtypes whose TxGNN node gives consistent drugs. The others fall back
+# on BREAST_NODE: in TxGNN, 'luminal A' and 'luminal B' have identical embeddings, and
+# 'basal-like' ranks tamoxifen first (inconsistent: basal tumours are usually ER-).
 SUBTYPE_NODES = {"Her2": "HER2 positive breast carcinoma"}
 
 
 def find_disease(kg: KnowledgeGraph, name: str) -> int:
-    """Indice global du nœud maladie de nom `name` (insensible à la casse)."""
+    """
+    Global index of the disease node with a given name (case insensitive).
+    ---
+    Input:
+    - kg (type:KnowledgeGraph): Knowledge graph
+    - name (type:str): Disease name
+    ---
+    Output:
+    - node(type:int): Global node index
+    """
     dis = kg.nodes_of_type(DISEASE)
     hit = dis[np.char.lower(kg.names(dis).astype(str)) == name.lower()]
     if len(hit) == 0:
@@ -197,50 +411,63 @@ def find_disease(kg: KnowledgeGraph, name: str) -> int:
 
 def anchor_embeddings(kg: KnowledgeGraph, n: int, subtypes=None, anchor_node: str = BREAST_NODE,
                       subtype_nodes: dict | None = None) -> np.ndarray:
-    """(n, dim) : embedding unitaire de l'ancre de chaque patiente.
-
-    subtypes = None -> tout le monde a l'ancre `anchor_node`.
-    Sinon, les patientes d'un sous-type présent dans `subtype_nodes` ont l'ancre de ce sous-type.
+    """
+    Unit embedding of the anchor of every patient (one disease, or one per subtype).
+    ---
+    Input:
+    - kg (type:KnowledgeGraph): Knowledge graph
+    - n (type:int): Number of patients
+    - subtypes (type:numpy.ndarray or None): Subtype of every patient (None = same anchor for all)
+    - anchor_node (type:str): Name of the default anchor disease
+    - subtype_nodes (type:dict or None): Subtype -> anchor disease name
+    ---
+    Output:
+    - A(type:numpy.ndarray): Matrix (n x dim) of anchor embeddings
     """
     subtype_nodes = SUBTYPE_NODES if subtype_nodes is None else subtype_nodes
-    A = np.tile(_unit(kg.embed([find_disease(kg, anchor_node)])[0]), (n, 1))
+    A = np.tile(unit(kg.embed([find_disease(kg, anchor_node)])[0]), (n, 1))
     if subtypes is not None:
         subtypes = np.asarray(subtypes)
         for st, name in subtype_nodes.items():
             mask = subtypes == st
             if mask.any():
-                A[mask] = _unit(kg.embed([find_disease(kg, name)])[0])
+                A[mask] = unit(kg.embed([find_disease(kg, name)])[0])
     return A.astype(np.float32)
 
 
 def anchored_pseudo(anchor: np.ndarray, pseudo: np.ndarray, center: np.ndarray, scale: float,
                     lam: float) -> np.ndarray:
-    """unit(ancre) + lam * écart centré, l'écart étant ramené à une norme moyenne de 1.
-
-    lam = 0 : classement de l'ancre seule (identique pour toutes les patientes d'une même ancre).
-    lam = 1 : l'écart de la patiente pèse en moyenne autant que l'ancre.
+    """
+    unit(anchor) + lam * centred deviation of the patient (deviation scaled to a mean norm of 1).
+    ---
+    Input:
+    - anchor (type:numpy.ndarray): Anchor embeddings (patients x dim)
+    - pseudo (type:numpy.ndarray): Pseudo-disease embeddings (patients x dim)
+    - center (type:numpy.ndarray): Cohort mean of the pseudo-diseases
+    - scale (type:float): Mean norm of the deviation
+    - lam (type:float): Weight of the deviation (0 = anchor only)
+    ---
+    Output:
+    - h(type:numpy.ndarray): Anchored embeddings (patients x dim)
     """
     return anchor + lam * (pseudo - center) / scale
 
 
-# --------------------------------------------------------------------------
-# Modèle complet
-# --------------------------------------------------------------------------
+#############################
+#------------ Full model --------------------#
+#############################
 class PatientToDrugModel:
-    """Patiente -> signature -> maladies (PPR) -> pseudo-maladie -> médicaments.
-
-    degree_correct :
-      'none'       masse PPR brute (les hubs dominent)
-      'stationary' divisée par la masse stationnaire (≈ degré)       [= True, ancien défaut]
-      'null_z'     z-score de chaque maladie par rapport à des signatures
-                   nulles « même degré » : (score - moyenne_nulle) / écart-type_nul.
-                   Répond à : « cette maladie sort-elle plus que pour des gènes
-                   au hasard de même connectivité ? »
-
-    anchor (défaut 'none' = comportement d'origine, rien ne change) :
-      'breast'     h = ancre 'breast cancer' + lam * écart centré de la patiente
-      'subtype'    idem, mais l'ancre dépend du sous-type (cf. SUBTYPE_NODES) ;
-                   il faut alors passer `subtypes` à predict()
+    """
+    Patient -> signature -> diseases (PageRank) -> pseudo-disease -> drugs (original version).
+    ---
+    Input:
+    - kg (type:KnowledgeGraph): Knowledge graph
+    - graph (type:PPRGraph): Diffusion graph
+    - col_nodes (type:numpy.ndarray): Global node index of every gene column
+    - ... (type:various): Settings, see __init__
+    ---
+    Output:
+    - None
     """
 
     def __init__(self, kg: KnowledgeGraph, graph: PPRGraph, col_nodes: np.ndarray, k: int = 100,
@@ -249,6 +476,32 @@ class PatientToDrugModel:
                  n_null: int = 200, seed: int = 0, anchor: str = "none", lam: float = 0.5,
                  anchor_node: str = BREAST_NODE, subtype_nodes: dict | None = None, min_expr: float = 0.0,
                  seed_weight: str = "uniform"):
+        """
+        Store the settings of the pipeline.
+        ---
+        Input:
+        - kg (type:KnowledgeGraph): Knowledge graph
+        - graph (type:PPRGraph): Diffusion graph
+        - col_nodes (type:numpy.ndarray): Global node index of every gene column
+        - k (type:int): Signature size
+        - sig_mode (type:str): 'abs', 'up' or 'down'
+        - alpha (type:float): PageRank restart probability
+        - top_n (type:int): Diseases used for the pseudo-disease
+        - degree_correct (type:bool or str): 'none', 'stationary' or 'null_z'
+        - emb_mode (type:str): 'genes', 'diseases' or 'mix'
+        - rel (type:numpy.ndarray or None): 'indication' relation vector
+        - n_null (type:int): Null signatures used by 'null_z'
+        - seed (type:int): Random seed
+        - anchor (type:str): 'none', 'breast' or 'subtype'
+        - lam (type:float): Weight of the patient deviation (anchored variant)
+        - anchor_node (type:str): Default anchor disease
+        - subtype_nodes (type:dict or None): Subtype -> anchor disease
+        - min_expr (type:float): Expression quantile filter of the signature
+        - seed_weight (type:str): 'uniform' or 'z' (PageRank start weighted by |z|)
+        ---
+        Output:
+        - None
+        """
         self.kg, self.graph, self.col_nodes = kg, graph, np.asarray(col_nodes)
         self.extractor = SignatureExtractor(k, sig_mode, min_expr)
         self.alpha, self.top_n = alpha, top_n
@@ -259,13 +512,19 @@ class PatientToDrugModel:
         self.anchor, self.lam = anchor, lam
         self.anchor_node, self.subtype_nodes = anchor_node, subtype_nodes
         assert seed_weight in ("uniform", "z"), "seed_weight doit être 'uniform' ou 'z'"
-        self.seed_weight = seed_weight  # 'z' : chaque gène de départ pèse selon son |z| dans le PageRank
+        self.seed_weight = seed_weight  # 'z': every start gene weighs its |z| in the PageRank
 
     def fit(self, X: np.ndarray, X_ref: np.ndarray | None = None):
-        """X_ref : matrice de référence pour les z-scores (ex. tissu normal, même colonnes que X).
-
-        Par défaut (None) la référence est la cohorte elle-même : on trouve ce qui distingue une
-        patiente des AUTRES cancers du sein, pas ce qui distingue un cancer du sein d'un tissu sain.
+        """
+        Learn the z-score reference (and the null / centre statistics if needed).
+    Default reference = the cohort itself: what distinguishes a patient from the OTHER patients.
+        ---
+        Input:
+        - X (type:numpy.ndarray): Expression matrix (patients x genes)
+        - X_ref (type:numpy.ndarray or None): Reference for the z-scores, e.g. normal tissue
+        ---
+        Output:
+        - self(type:PatientToDrugModel): The fitted model
         """
         self.extractor.fit(X if X_ref is None else X_ref)
         if self.degree_mode == "null_z":
@@ -275,7 +534,15 @@ class PatientToDrugModel:
         return self
 
     def _fit_center(self, X: np.ndarray):
-        """Moyenne des pseudo-maladies de la cohorte (X) et norme moyenne de l'écart à cette moyenne."""
+        """
+        Mean pseudo-disease of the cohort and mean norm of the deviation to it (anchored variant).
+        ---
+        Input:
+        - X (type:numpy.ndarray): Expression matrix (patients x genes)
+        ---
+        Output:
+        - None
+        """
         seeds = self.seeds(X)
         base = pseudo_disease_embedding(self.kg, self.graph, seeds, self.disease_scores(seeds, self.seed_weights(X)),
                                         self.emb_mode, self.top_n)
@@ -283,11 +550,20 @@ class PatientToDrugModel:
         self.scale_ = float(np.linalg.norm(base - self.center_, axis=1).mean()) + 1e-12
 
     def _fit_null(self, X: np.ndarray):
-        from analysis import make_null_seeds  # import local : évite un import circulaire
+        """
+        Mean / std of every disease score for degree-matched null signatures ('null_z').
+        ---
+        Input:
+        - X (type:numpy.ndarray): Expression matrix (patients x genes)
+        ---
+        Output:
+        - None
+        """
+        from analysis import make_null_seeds  # local import: avoids a circular import
         rng = np.random.default_rng(self.seed)
         real = self.seeds(X)
         pick = rng.choice(len(real), min(self.n_null, len(real)), replace=False)
-        pool = self.col_nodes[self.extractor.keep_]  # mêmes gènes autorisés que la vraie signature
+        pool = self.col_nodes[self.extractor.keep_]  # same allowed genes as the real signature
         gdeg = self.graph.degree[self.graph.local_of[pool]]
         null = make_null_seeds("degree_matched", [real[i] for i in pick], pool, gdeg, seed=self.seed)
         w = self.seed_weights(X)
@@ -297,16 +573,42 @@ class PatientToDrugModel:
         self.null_std_ = raw.std(axis=0) + 1e-12
 
     def seeds(self, X: np.ndarray) -> list:
-        """Signature de chaque patiente, sous forme d'indices globaux de nœuds."""
+        """
+        Signature of every patient, as global node indices.
+        ---
+        Input:
+        - X (type:numpy.ndarray): Expression matrix (patients x genes)
+        ---
+        Output:
+        - seeds(type:list): One array of global gene indices per patient
+        """
         return [self.col_nodes[row] for row in self.extractor.transform(X)]
 
     def seed_weights(self, X: np.ndarray) -> list | None:
-        """Poids |z| des gènes de chaque signature (None si seed_weight == 'uniform')."""
+        """
+        |z| weights of the signature genes (None if seed_weight == 'uniform').
+        ---
+        Input:
+        - X (type:numpy.ndarray): Expression matrix (patients x genes)
+        ---
+        Output:
+        - weights(type:list or None): One array of weights per patient
+        """
         if self.seed_weight == "uniform":
             return None
         return list(self.extractor.weights(X, self.extractor.transform(X)))
 
     def disease_scores(self, seeds: list, weights: list | None = None) -> np.ndarray:
+        """
+        Disease scores of every patient (PageRank + degree correction).
+        ---
+        Input:
+        - seeds (type:list): Signature of every patient (global indices)
+        - weights (type:list or None): Weights of the signature genes
+        ---
+        Output:
+        - scores(type:numpy.ndarray): Matrix (patients x diseases)
+        """
         if self.degree_mode == "null_z":
             raw = personalized_pagerank(self.graph, seeds, self.alpha, degree_correct="none", seed_weights=weights)
             return (raw - self.null_mean_) / self.null_std_
@@ -314,9 +616,19 @@ class PatientToDrugModel:
                                      seed_weights=weights)
 
     def predict(self, X: np.ndarray, seeds: list | None = None, subtypes=None) -> dict:
-        """subtypes : un sous-type par patiente, utilisé seulement si anchor == 'subtype'."""
+        """
+        Run the whole pipeline: diseases, pseudo-disease and drug scores.
+        ---
+        Input:
+        - X (type:numpy.ndarray): Expression matrix (patients x genes)
+        - seeds (type:list or None): Signatures to use (None = the real ones; given for the null controls)
+        - subtypes (type:numpy.ndarray or None): Subtype of every patient (only for anchor='subtype')
+        ---
+        Output:
+        - pred(type:dict): seeds, disease_scores, pseudo, drug_scores, drug_nodes
+        """
         seeds = self.seeds(X) if seeds is None else seeds
-        # Contrôles (seeds fournis) : mêmes poids que la vraie signature, posés sur d'autres gènes
+        # Controls (given seeds): same weights as the real signature, put on other genes
         dis = self.disease_scores(seeds, self.seed_weights(X))
         pseudo = pseudo_disease_embedding(self.kg, self.graph, seeds, dis, self.emb_mode, self.top_n)
         if self.anchor != "none":
@@ -329,55 +641,113 @@ class PatientToDrugModel:
         return {"seeds": seeds, "disease_scores": dis, "pseudo": pseudo,
                 "drug_scores": drugs, "drug_nodes": drug_nodes}
 
-# ==========================================================================
-# AMÉLIORATIONS (ajout) : classe dérivée, la classe d'origine n'est pas modifiée
-# ==========================================================================
+#############################
+#------------ Improved version: subclass, the original class is unchanged --------------------#
+#############################
 DRUG_CORRECT_MODES = ("none", "null_z")
 
 
 class ImprovedPatientToDrugModel(PatientToDrugModel):
-    """PatientToDrugModel + trois options (défauts = comportement d'origine) :
-
-    X_ref              référence FIXE des z-scores (ex. tissu normal). Utilisée par fit() quand on
-                       ne lui en passe pas, donc aussi dans cross_validation.cross_validate.
-    min_disease_genes  les maladies reliées à moins de n gènes ne peuvent plus être en tête
-                       (après correction de degré, 1 gène touché suffit à propulser une maladie de degré 1).
-    drug_correct       'null_z' : score de chaque médicament z-scoré contre de VRAIES maladies tirées au
-                       hasard -> retire les médicaments « hubs » qui sortent haut pour n'importe quelle maladie.
-    (sig_mode et alpha existent déjà dans PatientToDrugModel.)
+    """
+    PatientToDrugModel with optional improvements (defaults = original behaviour).
+    ---
+    Input:
+    - X_ref (type:numpy.ndarray or None): FIXED z-score reference, e.g. normal tissue
+    - min_disease_genes (type:int): Diseases linked to fewer genes can never be ranked first
+    - drug_correct (type:str): 'null_z': drug scores z-scored against random real diseases
+    - n_drug_null (type:int): Number of random diseases for drug_correct
+    ---
+    Output:
+    - None
     """
 
     def __init__(self, *args, X_ref: np.ndarray | None = None, min_disease_genes: int = 0,
                  drug_correct: str = "none", n_drug_null: int = 2000, **kwargs):
+        """
+        Store the extra settings and pass the others to PatientToDrugModel.
+        ---
+        Input:
+        - *args (type:tuple): Positional arguments of PatientToDrugModel
+        - X_ref (type:numpy.ndarray or None): Fixed z-score reference (also used by cross-validation)
+        - min_disease_genes (type:int): Minimum number of genes of a ranked disease
+        - drug_correct (type:str): 'none' or 'null_z'
+        - n_drug_null (type:int): Number of random diseases for drug_correct
+        - **kwargs (type:dict): Keyword arguments of PatientToDrugModel
+        ---
+        Output:
+        - None
+        """
         super().__init__(*args, **kwargs)
         assert drug_correct in DRUG_CORRECT_MODES, f"drug_correct doit être dans {DRUG_CORRECT_MODES}"
         self.X_ref, self.min_disease_genes = X_ref, min_disease_genes
         self.drug_correct, self.n_drug_null = drug_correct, n_drug_null
 
     def fit(self, X: np.ndarray, X_ref: np.ndarray | None = None):
-        # Avant super().fit : _fit_null / _fit_center appellent déjà disease_scores (donc le masque)
+        # Before super().fit: _fit_null / _fit_center already call disease_scores (hence the mask)
+        """
+        Compute the disease mask and the drug null statistics, then fit as the original model.
+        ---
+        Input:
+        - X (type:numpy.ndarray): Expression matrix (patients x genes)
+        - X_ref (type:numpy.ndarray or None): Reference for the z-scores (None = self.X_ref)
+        ---
+        Output:
+        - self(type:ImprovedPatientToDrugModel): The fitted model
+        """
         self.disease_ok_ = self.graph.degree[self.graph.disease_local] >= self.min_disease_genes
         if self.drug_correct == "null_z":
             self._fit_drug_null()
         return super().fit(X, self.X_ref if X_ref is None else X_ref)
 
     def _fit_drug_null(self):
+        """
+        Mean / std of every drug score against REAL diseases drawn at random. Some drugs score
+    high for any disease ('hubs'); z-scoring them asks 'is this drug more indicated for THIS
+    patient than for any disease?'.
+        ---
+        Input:
+        - None
+        ---
+        Output:
+        - None
+        """
         rng = np.random.default_rng(self.seed)
         dis = self.graph.disease_nodes
         pick = rng.choice(dis, min(self.n_drug_null, len(dis)), replace=False)
-        S, _ = score_drugs(self.kg, _unit(self.kg.embed(pick)), self.rel)
+        S, _ = score_drugs(self.kg, unit(self.kg.embed(pick)), self.rel)
         self.drug_mean_ = S.mean(axis=0)
         self.drug_std_ = S.std(axis=0) + 1e-12
 
     def disease_scores(self, seeds: list, weights: list | None = None) -> np.ndarray:
+        """
+        Disease scores of the original model, with excluded diseases set to the row minimum.
+        ---
+        Input:
+        - seeds (type:list): Signature of every patient (global indices)
+        - weights (type:list or None): Weights of the signature genes
+        ---
+        Output:
+        - scores(type:numpy.ndarray): Matrix (patients x diseases)
+        """
         dis = super().disease_scores(seeds, weights)
         ok = getattr(self, "disease_ok_", None)
         if ok is None or ok.all():
             return dis
-        # maladies exclues : ramenées au minimum de la ligne, donc jamais en tête
+        # excluded diseases: set to the row minimum, so never ranked first
         return np.where(ok[None, :], dis, dis.min(axis=1, keepdims=True))
 
     def predict(self, X: np.ndarray, seeds: list | None = None, subtypes=None) -> dict:
+        """
+        Prediction of the original model, with the drug correction applied if requested.
+        ---
+        Input:
+        - X (type:numpy.ndarray): Expression matrix (patients x genes)
+        - seeds (type:list or None): Signatures to use (None = the real ones)
+        - subtypes (type:numpy.ndarray or None): Subtype of every patient (anchored variant)
+        ---
+        Output:
+        - pred(type:dict): seeds, disease_scores, pseudo, drug_scores, drug_nodes
+        """
         out = super().predict(X, seeds=seeds, subtypes=subtypes)
         if self.drug_correct == "null_z":
             out["drug_scores"] = (out["drug_scores"] - self.drug_mean_) / self.drug_std_
