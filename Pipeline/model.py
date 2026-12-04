@@ -185,10 +185,12 @@ def _degree_mode(degree_correct) -> str:
 
 def personalized_pagerank(graph: PPRGraph, seed_nodes: list, alpha: float = 0.15,
                           n_iter: int = 40, batch: int = 64, degree_correct: bool | str = True,
-                          seed_weights: list | None = None) -> np.ndarray:
+                          seed_weights: list | None = None, degree_power: float = 1.0) -> np.ndarray:
     """
     Score every disease for every patient by diffusing the signature genes in the graph.
     'stationary' divides by the stationary mass (~degree): the score becomes an enrichment.
+    The weights may be negative (signed signature): they are normalised by sum |w|, and since the
+    diffusion is linear the result is PPR(positive genes) - PPR(negative genes).
     ---
     Input:
     - graph (type:PPRGraph): Diffusion graph
@@ -197,7 +199,9 @@ def personalized_pagerank(graph: PPRGraph, seed_nodes: list, alpha: float = 0.15
     - n_iter (type:int): Number of power iterations
     - batch (type:int): Patients processed together
     - degree_correct (type:bool or str): Degree correction ('null_z' is handled by the model)
-    - seed_weights (type:list or None): One array of positive weights per patient (None = uniform)
+    - seed_weights (type:list or None): One array of weights per patient, may be negative (None = uniform)
+    - degree_power (type:float): 'stationary' correction divides by stationary**degree_power
+      (1 = by the degree, 0.5 = by its square root)
     ---
     Output:
     - scores(type:numpy.ndarray): Matrix (patients x diseases) of scores
@@ -209,18 +213,18 @@ def personalized_pagerank(graph: PPRGraph, seed_nodes: list, alpha: float = 0.15
         chunk = seed_nodes[s:s + batch]
         S = np.zeros((n_nodes, len(chunk)), dtype=np.float32)
         for j, nodes in enumerate(chunk):
-            loc = graph.local_of[np.asarray(nodes)]
+            loc = graph.local_of[np.asarray(nodes, dtype=np.int64)]
             w = np.ones(len(loc)) if seed_weights is None else np.asarray(seed_weights[s + j], dtype=float)
             ok = loc >= 0                     # genes absent from the diffusion graph: ignored
-            if ok.any():
-                np.add.at(S[:, j], loc[ok], w[ok] / w[ok].sum())
+            if ok.any() and np.abs(w[ok]).sum() > 0:
+                np.add.at(S[:, j], loc[ok], w[ok] / np.abs(w[ok]).sum())
         P = S.copy()
         for _ in range(n_iter):
             P = (1 - alpha) * (graph.A @ P) + alpha * S
         out[s:s + len(chunk)] = P[graph.disease_local].T
     if degree_correct:
         stationary = graph.degree[graph.disease_local] / graph.degree.sum()
-        out = out / np.maximum(stationary, 1e-12)[None, :]
+        out = out / np.maximum(stationary, 1e-12)[None, :] ** degree_power
     return out
 
 
