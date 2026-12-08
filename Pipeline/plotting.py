@@ -22,6 +22,8 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 PALETTE = ["#4C72B0", "#DD8452", "#55A868", "#C44E52", "#8172B3", "#937860"]
+# Fixed order of the configuration colours (validated categorical order: blue, orange, aqua, yellow, magenta)
+CONFIG_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#6a4ce2"]
 # Colours of the conditions (real / null controls), shared by all figures
 COND = {"real": ("réel", "C0"), "random": ("gènes au hasard", "0.75"),
         "degree_matched": ("gènes même degré", "0.45")}
@@ -468,7 +470,7 @@ def plot_specificity(res: pd.DataFrame, path):
     panels = [("1. maladie", "Sous-objectif 1 : maladie du sous-type"),
               ("2. médicament", "Sous-objectif 2 : médicaments du sous-type")]
     fig, axes = plt.subplots(1, 3, figsize=(15, 4.5), gridspec_kw={"width_ratios": [3, 2, 1.4]})
-    cfg_colors = {c: col for c, col in zip(configs, ["C0", "C2", "C4", "C1"])}
+    cfg_colors = {c: col for c, col in zip(configs, CONFIG_COLORS)}
     w = 0.8 / len(configs)
     for ax, (obj, title) in zip(axes[:2], panels):
         d = au[au.objective == obj]
@@ -492,7 +494,7 @@ def plot_specificity(res: pd.DataFrame, path):
         ax.set_yticks(np.arange(0, 1.01, 0.2))
         ax.set_ylabel("AUROC (0.5 = pas spécifique)")
         ax.set_title(title, fontsize=10)
-    axes[0].legend(fontsize=7, loc="lower left")
+    h0, l0 = axes[0].get_legend_handles_labels()
     ax = axes[2]
     if len(hit):
         x = np.arange(len(configs))
@@ -501,15 +503,16 @@ def plot_specificity(res: pd.DataFrame, path):
             ax.bar(x + (j - 1) * 0.27, [100 * vi["hit10"] for vi in v], 0.27, color=col, label=lab,
                    yerr=[[100 * (vi["hit10"] - vi["ci_low"]) for vi in v],
                          [100 * (vi["ci_high"] - vi["hit10"]) for vi in v]], capsize=2)
-        ax.set_xticks(x, configs)
+        ax.set_xticks(x, configs, rotation=25 if len(configs) > 2 else 0, ha="right" if len(configs) > 2 else "center")
         ax.set_ylabel("% de patientes")
-        ax.set_title("Maladie « breast » dans le top 10", fontsize=10)
-        ax.legend(fontsize=7)
+        ax.set_title("Maladie « breast » dans le top 10\n(bleu = réel ; gris clair / foncé = hasard / même degré)",
+                     fontsize=9)
     for a in axes:
         a.spines[["top", "right"]].set_visible(False)
     fig.suptitle("La prédiction est-elle propre à la patiente ?  (* : p de permutation < 0.05 ; barres : IC 95 %)",
                  fontweight="bold")
-    fig.tight_layout()
+    fig.legend(h0, l0, loc="lower center", ncol=min(len(l0), 4), fontsize=8, frameon=False)
+    fig.tight_layout(rect=(0, 0.06 + 0.035 * ((len(l0) - 1) // 4), 1, 1))
     fig.savefig(path, dpi=150)
     plt.close(fig)
     print(f"Figure : {path.resolve()}")
@@ -756,3 +759,252 @@ def fig_lambda_tradeoff(grid, path, emb="mix", anchor="breast"):
     axes[0].legend(fontsize=9)
     fig.suptitle(f"Ancre breast cancer, pseudo-maladie {emb}")
     _save(fig, path)
+
+
+#############################
+#------------ 7. Healthy tissue as reference (main.py normal-ref) --------------------#
+#############################
+REAL_BLUE = "#257de0"
+NR_COND = {"real": ("réel", REAL_BLUE), "random": ("gènes au hasard", "#c8c8c8"),
+           "degree_matched": ("gènes même degré", "#8c8c8c")}
+INK, INK2 = "#191919", "#666666"
+DIVERGING = matplotlib.colors.LinearSegmentedColormap.from_list(
+    "bleu_rouge", ["#0e3d7e", "#338ced", "#efefef", "#ec4647", "#8f1d1e"])
+SEQUENTIAL = matplotlib.colors.LinearSegmentedColormap.from_list(
+    "bleu", ["#f4f8fd", "#9dc8f7", "#338ced", "#1757ac", "#0e3d7e"])
+NR_RC = {**NO_SPINES, "font.size": 9, "axes.edgecolor": "#9c9c9c", "axes.labelcolor": INK,
+         "xtick.color": INK2, "ytick.color": INK2, "axes.titleweight": "bold", "axes.titlesize": 10,
+         "axes.titlelocation": "left"}
+
+
+def _wrap(name: str) -> str:
+    """
+    Put a long configuration name on two lines (at the first space after the middle).
+    ---
+    Input:
+    - name (type:str): Configuration name
+    ---
+    Output:
+    - wrapped(type:str): Name with a line break
+    """
+    if len(name) < 12 or " " not in name:
+        return name
+    cut = name.find(" ", len(name) // 2 - 2)
+    cut = cut if cut > 0 else name.rfind(" ")
+    return name[:cut] + "\n" + name[cut + 1:]
+
+
+def _cond_bars(ax, summary, configs, col, scale=1.0, label_real="{:.0f}"):
+    """
+    Grouped bars real / random / degree-matched for every configuration; value written on the real bar.
+    ---
+    Input:
+    - ax (type:matplotlib.axes.Axes): Axes
+    - summary (type:pandas.DataFrame): One row per (config, condition)
+    - configs (type:list): Configuration names (x order)
+    - col (type:str): Metric to plot
+    - scale (type:float): Multiplier of the values
+    - label_real (type:str): Format of the value written above the real bar
+    ---
+    Output:
+    - None
+    """
+    x = np.arange(len(configs))
+    w = 0.27
+    for j, (c, (lab, color)) in enumerate(NR_COND.items()):
+        v = [summary[(summary.config == cfg) & (summary.condition == c)][col].iloc[0] * scale for cfg in configs]
+        ax.bar(x + (j - 1) * w, v, w, color=color, label=lab, edgecolor="white", linewidth=1)
+        if c == "real":
+            for xi, vi in zip(x + (j - 1) * w, v):
+                ax.text(xi, vi, label_real.format(vi), ha="center", va="bottom", fontsize=7.5, color=INK)
+    ax.set_xticks(x, [_wrap(c) for c in configs], fontsize=8)
+    ax.grid(axis="y", color="#e6e6e6", lw=0.6)
+    ax.set_axisbelow(True)
+
+
+@_style(**NR_RC)
+def fig_normal_qc(X, X_ref, labels, path, n_genes=2000):
+    """
+    Checks before using the normal tissue: same scale as the tumours, and where it sits among them.
+    ---
+    Input:
+    - X (type:numpy.ndarray): Tumours (patients x genes)
+    - X_ref (type:numpy.ndarray): Normal tissue (samples x genes), already aligned
+    - labels (type:numpy.ndarray): Subtype of every patient
+    - path (type:pathlib.Path or str): Output PNG file
+    - n_genes (type:int): Most variable genes used by the PCA
+    ---
+    Output:
+    - None
+    """
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.4))
+    ax = axes[0]
+    mt, mn = np.median(X, axis=0), np.median(X_ref, axis=0)
+    hb = ax.hexbin(mn, mt, gridsize=60, bins="log", cmap=SEQUENTIAL, mincnt=1, linewidths=0)
+    lo, hi = min(mn.min(), mt.min()), max(mn.max(), mt.max())
+    ax.plot([lo, hi], [lo, hi], color=INK, lw=0.8, ls="--")
+    ax.text(0.03, 0.97, f"{len(mt)} gènes\nécart médian = {np.median(mt - mn):+.2f}\n"
+            f"Spearman = {pd.Series(mt).corr(pd.Series(mn), method='spearman'):.3f}",
+            transform=ax.transAxes, va="top", fontsize=8, color=INK)
+    ax.set_xlabel("médiane du gène, tissu normal")
+    ax.set_ylabel("médiane du gène, tumeurs")
+    ax.set_title("A. Même échelle ? (1 point = 1 gène)")
+    cb = fig.colorbar(hb, ax=ax, shrink=0.8, label="nb de gènes")
+    cb.formatter = matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}")
+    cb.update_ticks()
+
+    ax = axes[1]
+    A = np.vstack([X, X_ref]).astype(np.float64)
+    top = np.argsort(-A.var(axis=0))[:n_genes]
+    A = A[:, top] - A[:, top].mean(axis=0)
+    U, sv, _ = np.linalg.svd(A, full_matrices=False)
+    pc = U[:, :2] * sv[:2]
+    var = sv ** 2 / (sv ** 2).sum()
+    nt = len(X)
+    ax.scatter(pc[:nt, 0], pc[:nt, 1], s=7, color="#c8c8c8", lw=0, label=f"tumeurs (n = {nt})")
+    ax.scatter(pc[nt:, 0], pc[nt:, 1], s=14, color=REAL_BLUE, lw=0.4, edgecolor="white",
+               label=f"tissu normal (n = {len(X_ref)})")
+    for st in sorted(set(labels)):  # centre of every subtype, labelled directly
+        c = pc[:nt][labels == st].mean(axis=0)
+        ax.scatter(*c, s=40, color=INK, marker="D", zorder=4)
+        ax.annotate(st, c, xytext=(5, 4), textcoords="offset points", fontsize=8.5, color=INK, fontweight="bold")
+    ax.set_xlabel(f"PC1 ({100 * var[0]:.0f} %)")
+    ax.set_ylabel(f"PC2 ({100 * var[1]:.0f} %)")
+    ax.set_title(f"B. ACP tumeurs + normal ({n_genes} gènes les plus variables)")
+    ax.legend(fontsize=8, frameon=False, loc="best")
+    _save(fig, path)
+
+
+@_style(**NR_RC)
+def fig_markers(table: pd.DataFrame, path, refs=("cohorte", "normal"),
+                titles=("réf. = cohorte (original)", "réf. = tissu normal")):
+    """
+    Marker genes x subtypes: median z-score and % of the signatures that contain the gene,
+    with the cohort reference and with the normal tissue reference.
+    ---
+    Input:
+    - table (type:pandas.DataFrame): Output of analysis.marker_table
+    - path (type:pathlib.Path or str): Output PNG file
+    - refs (type:tuple): Reference names (columns of the figure)
+    - titles (type:tuple): Column titles
+    ---
+    Output:
+    - None
+    """
+    genes = list(dict.fromkeys(table["gene"]))
+    groups = table.drop_duplicates("gene").set_index("gene")["group"]
+    subtypes = list(dict.fromkeys(table["subtype"]))
+    vmax = float(np.clip(np.nanpercentile(np.abs(table["median_z"]), 95), 1, 8))
+    fig, axes = plt.subplots(2, len(refs), figsize=(4.3 * len(refs) + 1.6, 9.2))
+    for j, ref in enumerate(refs):
+        d = table[table.ref == ref]
+        for i, (col, cmap, norm, fmt, unit) in enumerate([
+                ("median_z", DIVERGING, matplotlib.colors.Normalize(-vmax, vmax), "{:+.1f}", "z-score médian"),
+                ("pct_in_signature", SEQUENTIAL, matplotlib.colors.Normalize(0, 100), "{:.0f}",
+                 "% de patientes avec le gène dans leur signature")]):
+            ax = axes[i, j]
+            M = d.pivot(index="gene", columns="subtype", values=col).loc[genes, subtypes].to_numpy()
+            im = ax.imshow(M, cmap=cmap, norm=norm, aspect="auto")
+            for a in range(M.shape[0]):
+                for b in range(M.shape[1]):
+                    rgba = cmap(norm(M[a, b]))
+                    dark = 0.299 * rgba[0] + 0.587 * rgba[1] + 0.114 * rgba[2] < 0.55
+                    ax.text(b, a, fmt.format(M[a, b]), ha="center", va="center", fontsize=7.5,
+                            color="white" if dark else INK)
+            ax.set_xticks(range(len(subtypes)), subtypes)
+            ax.set_yticks(range(len(genes)), [f"{g}  ({groups[g]})" for g in genes] if j == 0 else [])
+            ax.tick_params(length=0)
+            for spine in ax.spines.values():
+                spine.set_visible(False)
+            for a in range(1, len(genes)):  # thin separators between gene groups
+                if groups[genes[a]] != groups[genes[a - 1]]:
+                    ax.axhline(a - 0.5, color="white", lw=2.5)
+            ax.set_title(f"{titles[j]}\n{unit}", fontsize=9.5)
+            if j == len(refs) - 1:
+                fig.colorbar(im, ax=axes[i, :].tolist(), shrink=0.75, pad=0.02)
+    fig.suptitle("Ce que la signature « voit » des gènes marqueurs du cancer du sein", fontweight="bold",
+                 x=0.02, ha="left")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  {path}")
+
+
+@_style(**NR_RC)
+def fig_normal_summary(summary: pd.DataFrame, per_patient: pd.DataFrame, spec: pd.DataFrame, configs: list,
+                       n_drugs: int, n_diseases: int, target: str, path):
+    """
+    One figure, every sub-goal: real signatures vs the two gene controls, for every configuration.
+    ---
+    Input:
+    - summary (type:pandas.DataFrame): Rows of analysis.normal_ref_metrics with a 'config' column
+    - per_patient (type:pandas.DataFrame): Per-patient ranks with a 'config' column
+    - spec (type:pandas.DataFrame): Specificity results with a 'config' column
+    - configs (type:list): Configuration names (x order)
+    - n_drugs (type:int): Number of ranked drugs (chance = n / 2)
+    - n_diseases (type:int): Number of diseases
+    - target (type:str): Pattern of the target diseases
+    - path (type:pathlib.Path or str): Output PNG file
+    ---
+    Output:
+    - None
+    """
+    fig, axes = plt.subplots(2, 3, figsize=(16, 8.4))
+    sets = [c[4:] for c in summary.columns if c.startswith("pct_")]
+    titles = {"literature": "gènes connus du cancer du sein (PAM50 + drivers)",
+              "graph": f"gènes reliés à une maladie « {target} » dans le graphe"}
+    for ax, s in zip(axes[0, :2], (sets + [None])[:2]):
+        if s is None:
+            ax.axis("off")
+            continue
+        _cond_bars(ax, summary, configs, f"pct_{s}", label_real="{:.1f}")
+        ax.set_ylabel("% des gènes de la signature")
+        ax.set_title(f"{'AB'[sets.index(s)]}. Signature : part de {titles.get(s, s)}", fontsize=9.5)
+    ax = axes[0, 2]
+    _cond_bars(ax, summary, configs, "hit@10", 100)
+    ax.set_ylabel("% de patientes")
+    ax.set_ylim(0, 105)
+    ax.set_title(f"C. Sous-objectif 1 : une maladie « {target} » dans le top 10")
+
+    ax = axes[1, 0]
+    real = per_patient[per_patient.condition == "real"]
+    data = [real.loc[real.config == c, "best_breast_rank"].dropna().to_numpy() for c in configs]
+    bp = ax.boxplot(data, widths=0.5, patch_artist=True, showfliers=False,
+                    medianprops={"color": INK, "lw": 1.5}, whiskerprops={"color": INK2},
+                    capprops={"color": INK2})
+    for patch in bp["boxes"]:
+        patch.set_facecolor(REAL_BLUE)
+        patch.set_edgecolor("white")
+    ax.set_yscale("log")
+    ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}"))
+    ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+    ax.invert_yaxis()
+    ax.axhline(10, color=INK, lw=0.8, ls="--")
+    ax.text(0.55, 10, "top 10", va="bottom", fontsize=7.5, color=INK2)
+    ax.set_xticks(range(1, len(configs) + 1), [_wrap(c) for c in configs], fontsize=8)
+    ax.set_ylabel(f"rang (sur {n_diseases}, échelle log)")
+    ax.set_title(f"D. Rang de la 1re maladie « {target} » par patiente\n    (signatures réelles ; haut = mieux)")
+    ax.grid(axis="y", color="#e6e6e6", lw=0.6)
+
+    ax = axes[1, 1]
+    _cond_bars(ax, summary, configs, "median_rank")
+    ax.axhline(n_drugs / 2, color=INK, ls="--", lw=0.8)
+    ax.text(len(configs) - 0.5, n_drugs / 2, "hasard", va="bottom", ha="right", fontsize=7.5, color=INK2)
+    ax.set_ylabel(f"rang médian (sur {n_drugs} ; plus bas = mieux)")
+    ax.set_title(f"E. Sous-objectif 2 : rang des médicaments « {target} »")
+
+    ax = axes[1, 2]
+    au = spec[spec["auroc"].notna()].groupby(["config", "condition"])["auroc"].mean().reset_index()
+    au = au.rename(columns={"auroc": "mean_auroc"})
+    _cond_bars(ax, au, configs, "mean_auroc", label_real="{:.2f}")
+    ax.axhline(0.5, color=INK, ls="--", lw=0.8)
+    ax.set_ylim(0.3, 1.08)
+    ax.set_ylabel("AUROC moyen (0.5 = pas spécifique)")
+    ax.set_title("F. Spécificité : bonne maladie / bon médicament\n    chez le bon sous-type (moyenne des cibles)")
+    h, lab = axes[0, 2].get_legend_handles_labels()
+    fig.legend(h, lab, loc="lower center", ncol=3, fontsize=9, frameon=False)
+    fig.suptitle("Tissu sain comme référence : la signature réelle fait-elle mieux que des gènes au hasard ?",
+                 fontweight="bold", x=0.01, ha="left")
+    fig.tight_layout(rect=(0, 0.04, 1, 0.97))
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    print(f"  {path}")

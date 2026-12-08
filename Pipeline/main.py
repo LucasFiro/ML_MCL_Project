@@ -1,11 +1,12 @@
 """
-Single entry point of the project: one sub-command per experiment.
+Single entry point of the project: one action per experiment.
 
-    python main.py <command> [options]          (python main.py <command> -h for help)
+    python main.py <action> [--synthetic]
 
-Commands
-    run                   full pipeline on one configuration (default command)
+Actions
+    run                   full pipeline on one configuration
     specificity           MAIN QUESTION: is the prediction specific to the patient?
+    normal-ref            healthy tissue (Data/normal_<omics>.pkl) as z-score reference vs cohort
     compare               before / after comparison, one improvement at a time
     signature-size        signature size (k = 10 ... 5000) vs raw expression
     signature-validation  does the signature contain breast cancer genes?
@@ -13,15 +14,18 @@ Commands
     anchor-grid           anchored variant (anchor + lam * patient's own deviation)
     decoder               diagnostic of the TxGNN decoder on real disease nodes
     summary               summary figures from the CSV files already produced
+    none                  do nothing (default)
+
+The settings of every action are defined in ACTION_SETTINGS at the end of this file.
 
 Run from ML_MCL_Project/Pipeline. By default the data are read in ../Data, the tables are
 written in ../results/<experiment>/ and the figures in ../figures/<experiment>/.
 
 Examples
-    python main.py --synthetic                  # quick test (= run)
-    python main.py run --cv-baseline            # original pipeline on the real data
+    python main.py run --synthetic              # quick test
+    python main.py run                          # original pipeline on the real data
     python main.py specificity                  # main question
-    python main.py compare --cv                 # before / after
+    python main.py normal-ref                   # healthy tissue as reference (figures in ../figures/normal_ref)
 
 Code organisation
     load_data.py   reading of the files (TxGNN graph, omics, synthetic dataset)
@@ -34,7 +38,6 @@ Code organisation
 from __future__ import annotations
 
 import argparse
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -44,33 +47,46 @@ import analysis as an
 import plotting as pl
 from clean_data import load_inputs
 from load_data import DRUG, load_kg
-from model import (DEFAULT_PPR_RELATIONS, DEGREE_MODES, ImprovedPatientToDrugModel, PatientToDrugModel,
-                   build_ppr_graph, indication_vector)
+from model import (DEFAULT_PPR_RELATIONS, ImprovedPatientToDrugModel, PatientToDrugModel,
+                   SignatureExtractor, build_ppr_graph, indication_vector)
+
+##########################################################
+#------------ Argparser new version hand made --------------------#
+##########################################################
+#--------------------- Parse command line arguments ------------------#
+ACTIONS = ["run", "specificity", "normal-ref", "compare", "signature-size", "signature-validation",
+           "experiments", "anchor-grid", "decoder", "summary", "none"]
+
+parser = argparse.ArgumentParser()
+parser.add_argument(
+    "action",
+    type=str,
+    choices=ACTIONS,
+    nargs="?",
+    default="none",
+    help="Action demanded: 'run', 'specificity', 'normal-ref', 'compare', 'signature-size', 'signature-validation', "
+         "'experiments', 'anchor-grid', 'decoder', 'summary', or 'none', for informations about each "
+         "functions please refer to the README.md file in the root directory of the project."
+)
+parser.add_argument(
+    "--synthetic",
+    action="store_true",
+    help="Use the fake dataset to quickly test the whole chain."
+)
+args = parser.parse_args()
+action = args.action
+synthetic = args.synthetic
+
+
+#--------------------- Print the action demanded ---------------------#
+print(50 * "#")
+print(f"Demanded action : {action}")
+print(50 * "#")
 
 
 #############################
-#------------ Shared options --------------------#
+#------------ Shared helpers --------------------#
 #############################
-def add_data_args(p, out="../results"):
-    """
-    Add the data options shared by the commands.
-    ---
-    Input:
-    - p (type:argparse.ArgumentParser): Parser of the command
-    - out (type:str): Default output folder
-    ---
-    Output:
-    - None
-    """
-    p.add_argument("--synthetic", action="store_true", help="fake dataset to test the whole chain")
-    p.add_argument("--data-dir", default="../Data")
-    p.add_argument("--omics", nargs="+", default=["transcriptomics"], choices=["transcriptomics", "proteomics"])
-    p.add_argument("--mapping-csv", default=None, help="CSV (columns ensembl,symbol) instead of mygene")
-    p.add_argument("--out", default=out)
-    p.add_argument("--fig-dir", default="../figures",
-                   help="folder of the figures (one sub-folder per experiment, named after --out)")
-
-
 def fig_path(args, name):
     """
     Path of a figure: <fig-dir>/<last folder of --out>/<name> (folder created if needed).
@@ -100,26 +116,6 @@ def cache_dir(args):
     folder = Path(args.out).parent
     folder.mkdir(parents=True, exist_ok=True)
     return folder
-
-
-def add_model_args(p, k=True):
-    """
-    Add the model options shared by the commands.
-    ---
-    Input:
-    - p (type:argparse.ArgumentParser): Parser of the command
-    - k (type:bool): Also add --k
-    ---
-    Output:
-    - None
-    """
-    if k:
-        p.add_argument("--k", type=int, default=100, help="signature size per patient")
-    p.add_argument("--top-n", type=int, default=10, help="number of diseases kept (3, 5, 10...)")
-    p.add_argument("--degree-correct", default="stationary", choices=DEGREE_MODES)
-    p.add_argument("--rel", default="auto", choices=["auto", "none"],
-                   help="auto: 'indication' vector of w_rels ; none: plain dot product")
-    p.add_argument("--target", default="breast", help="pattern of the target diseases (sub-goal 1)")
 
 
 def setup(args):
@@ -203,7 +199,7 @@ def cmd_run(args):
             return PatientToDrugModel(kg, graph, col_nodes, **common)
         return ImprovedPatientToDrugModel(kg, graph, col_nodes, sig_mode=args.sig_mode, alpha=args.alpha,
                                           X_ref=X_ref, min_disease_genes=args.min_disease_genes,
-                                          drug_correct=args.drug_correct, **common)
+                                          drug_correct=args.drug_correct, std_floor_q=args.std_floor_q, **common)
 
     model = factory(**anchor_kw).fit(X)
     pred = model.predict(X, subtypes=subtypes)
@@ -314,6 +310,99 @@ def cmd_specificity(args):
 
 
 #############################
+#------------ normal-ref: healthy tissue as reference --------------------#
+#############################
+def cmd_normal_ref(args):
+    """
+    Healthy breast tissue (Data/normal_<omics>.pkl) as the z-score reference, compared with the
+    original cohort reference: signature content, sub-goals 1 and 2, patient specificity, each
+    against the null controls. Writes 4 figures and the CSV tables.
+    ---
+    Input:
+    - args (type:argparse.Namespace): Options of the 'normal-ref' command
+    ---
+    Output:
+    - None
+    """
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    args.zref, args.tumor_only = "normal", True
+    X, labels, _, kg, col_nodes, expected, ref = load_inputs(args, cache_dir(args), with_ref=True)
+    X_ref = ref["X_ref"]
+    if X_ref is None:
+        raise SystemExit("Aucun tissu normal : mettre normal_<omics>.pkl dans le dossier Data/.")
+    literature = an.LITERATURE_GENES
+    if args.synthetic:  # no 'breast' disease nor real gene names in the fake dataset
+        args.target, literature = "LumA", None
+
+    graph = build_ppr_graph(kg, DEFAULT_PPR_RELATIONS)
+    rel = indication_vector(kg, args.rel)
+    dis_names = kg.names(graph.disease_nodes)
+    drug_nodes = kg.nodes_of_type(DRUG)
+    tgt = an.target_diseases(dis_names, args.target)
+    ref_drugs = an.reference_drugs(kg, graph.disease_nodes, tgt, drug_nodes)
+    print(f"{len(tgt)} maladies cibles, {len(ref_drugs)} médicaments de référence ('{args.target}')")
+    print("Listes de gènes :")
+    sets = an.reference_sets(kg, col_nodes, args.target, literature)
+    print("Cibles de spécificité :")
+    dis_t = an.disease_targets(dis_names, args.synthetic, sorted(set(labels)))
+    drg_t = an.drug_targets(kg.names(drug_nodes), args.synthetic, expected)
+
+    print("\nFigure de contrôle (échelle, ACP) :")
+    pl.fig_normal_qc(X, X_ref, labels, fig_path(args, "normal_ref_0_controle.png"))
+
+    summaries, pps, specs = [], [], []
+    for name in args.configs:
+        cfg = dict(an.NORMAL_REF_CONFIGS[name])
+        use_normal = cfg.pop("ref") == "normal"
+        print(f"\n=== {name}")
+        model = ImprovedPatientToDrugModel(kg, graph, col_nodes, k=args.k, top_n=args.top_n,
+                                           degree_correct=args.degree_correct, emb_mode=args.emb_mode, rel=rel,
+                                           X_ref=X_ref if use_normal else None, **cfg).fit(X)
+        s, pp, sp = an.normal_ref_metrics(model, X, labels, col_nodes, sets, tgt, ref_drugs, dis_t, drg_t)
+        summaries.append(s.assign(config=name))
+        pps.append(pp.assign(config=name))
+        specs.append(sp.assign(config=name))
+        print(s.set_index("condition").round(3).to_string())
+    summary = pd.concat(summaries, ignore_index=True)
+    per_patient = pd.concat(pps, ignore_index=True)
+    spec = pd.concat(specs, ignore_index=True)
+    summary.to_csv(out / "normal_ref_summary.csv", index=False)
+    per_patient.to_csv(out / "normal_ref_per_patient.csv", index=False)
+    spec.to_csv(out / "normal_ref_specificity.csv", index=False)
+    verdicts = an.specificity_verdicts(spec)
+    verdicts.to_csv(out / "normal_ref_verdicts.csv", index=False)
+
+    # Marker genes: z-scores and signatures, cohort reference (original) vs normal tissue (up)
+    exts = {"cohorte": SignatureExtractor(args.k, "abs").fit(X),
+            "normal": SignatureExtractor(args.k, "up", std_floor_q=0.1).fit(X_ref)}
+    markers = an.marker_table(X, labels, kg.names(col_nodes), exts)
+
+    print("\nFigures :")
+    if len(markers):
+        markers.to_csv(out / "normal_ref_markers.csv", index=False)
+        pl.fig_markers(markers, fig_path(args, "normal_ref_1_marqueurs.png"),
+                       titles=("réf. = cohorte, |z| (original)", "réf. = tissu normal, gènes ↑"))
+    else:
+        print("  (aucun gène marqueur trouvé : figure des marqueurs ignorée)")
+    pl.fig_normal_summary(summary, per_patient, spec, list(args.configs), len(drug_nodes), len(dis_names),
+                          args.target, fig_path(args, "normal_ref_2_resume.png"))
+    pl.plot_specificity(spec, fig_path(args, "normal_ref_3_specificite.png"))
+
+    pd.set_option("display.width", 250)
+    cols = [c for c in summary.columns if c.startswith("pct_")] + ["hit@10", "breast_rank_median", "median_rank"]
+    print("\nRésumé (réel ; entre parenthèses : meilleur contrôle) :")
+    real = summary[summary.condition == "real"].set_index("config")[cols]
+    null = summary[summary.condition != "real"].groupby("config")[cols]
+    best = pd.concat([null.max()[[c for c in cols if c.startswith("pct_") or c.startswith("hit")]],
+                      null.min()[["breast_rank_median", "median_rank"]]], axis=1)[cols]
+    print(real.round(3).astype(str).add(" (").add(best.loc[real.index].round(3).astype(str)).add(")")
+          .to_string())
+    print("\nVERDICT de spécificité :")
+    print(verdicts.to_string(index=False))
+
+
+#############################
 #------------ compare: before / after --------------------#
 #############################
 def cmd_compare(args):
@@ -373,7 +462,7 @@ def cmd_compare(args):
                                           degree_correct=args.degree_correct, emb_mode=args.emb_mode, rel=rel,
                                           sig_mode=cfg["sig_mode"], alpha=cfg["alpha"], X_ref=X_ref,
                                           min_disease_genes=cfg["min_disease_genes"],
-                                          drug_correct=cfg["drug_correct"])
+                                          drug_correct=cfg["drug_correct"], std_floor_q=cfg["std_floor_q"])
 
     res, cvs = [], []
     for name, cfg in configs:
@@ -591,130 +680,123 @@ def cmd_summary(args):
 
 
 #############################
-#------------ Command line --------------------#
+#------------ Settings of every action --------------------#
 #############################
-def build_parser():
-    """
-    Command line parser with one sub-command per experiment.
-    ---
-    Input:
-    - None
-    ---
-    Output:
-    - parser(type:argparse.ArgumentParser): The parser
-    """
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = parser.add_subparsers(dest="command")
+# Shared data settings (formerly add_data_args)
+DATA_SETTINGS = dict(synthetic=synthetic, data_dir="../Data", omics=["transcriptomics"], mapping_csv=None,
+                     fig_dir="../figures")
+# Shared model settings (formerly add_model_args)
+MODEL_SETTINGS = dict(k=100, top_n=10, degree_correct="stationary", rel="auto", target="breast")
 
-    p = sub.add_parser("run", help="full pipeline (default command)")
-    add_data_args(p, out=None)
-    add_model_args(p)
-    p.add_argument("--min-expr", type=float, default=0.0,
-                   help="exclude from the signature the genes whose mean expression is under this quantile")
-    p.add_argument("--seed-weight", default="uniform", choices=["uniform", "z"],
-                   help="z: every start gene weighs its |z| in the PageRank")
-    p.add_argument("--drug-pool", default="all", choices=["all", "indicated"],
-                   help="indicated: rank only among drugs with an indication")
-    p.add_argument("--emb-mode", default="mix", choices=["genes", "diseases", "mix"])
-    p.add_argument("--n-splits", type=int, default=5)
-    p.add_argument("--skip-cv", action="store_true")
-    g = p.add_argument_group("improvements (defaults = original version ; outputs in results/improved/)")
-    g.add_argument("--zref", default="cohort", choices=["cohort", "normal"],
-                   help="z-score reference: cohort (original) or normal tissue (if present)")
-    g.add_argument("--tumor-only", action="store_true", help="exclude normal tissue from the patients")
-    g.add_argument("--sig-mode", default="abs", choices=["abs", "up", "down"])
-    g.add_argument("--alpha", type=float, default=0.15, help="PageRank restart probability")
-    g.add_argument("--min-disease-genes", type=int, default=0, help="ignore the diseases linked to < n genes")
-    g.add_argument("--drug-correct", default="none", choices=["none", "null_z"])
-    g.add_argument("--improved", action="store_true", help="turn on every improvement (see analysis.IMPROVED)")
-    g = p.add_argument_group("anchored variant (default 'none' = original version)")
-    g.add_argument("--anchor", default="none", choices=["none", "breast", "subtype", "subtype_pred"])
-    g.add_argument("--lam", type=float, default=0.5, help="weight of the patient's own deviation")
-    g.add_argument("--anchor-node", default=None, help="name of the anchor node (default: 'breast cancer')")
-    g.add_argument("--cv-baseline", action="store_true", help="add raw expression and binary signature to the CV")
-    p.set_defaults(func=cmd_run)
+ACTION_SETTINGS = {
+    "run": dict(
+        **DATA_SETTINGS, **MODEL_SETTINGS,
+        out=None,                 # None: ../results/run or ../results/improved (chosen in cmd_run)
+        min_expr=0.0,             # exclude the genes whose mean expression is under this quantile
+        seed_weight="uniform",    # "uniform" or "z" (every start gene weighs its |z| in the PageRank)
+        drug_pool="all",          # "all" or "indicated" (rank only among drugs with an indication)
+        emb_mode="mix",           # "genes", "diseases" or "mix"
+        n_splits=5,
+        skip_cv=False,
+        cv_baseline=False,        # add raw expression and binary signature to the CV
+        # Improvements (defaults = original version)
+        zref="cohort",            # "cohort" (original) or "normal" (normal tissue, if present)
+        tumor_only=False,         # exclude normal tissue from the patients
+        sig_mode="abs",           # "abs", "up" or "down"
+        alpha=0.15,               # PageRank restart probability
+        min_disease_genes=0,      # ignore the diseases linked to < n genes
+        drug_correct="none",      # "none" or "null_z"
+        std_floor_q=0.0,          # floor of the reference std (quantile; 0.1 advised with the normal tissue)
+        improved=False,           # turn on every improvement (see analysis.IMPROVED)
+        # Anchored variant (default "none" = original version)
+        anchor="none",            # "none", "breast", "subtype" or "subtype_pred"
+        lam=0.5,                  # weight of the patient's own deviation
+        anchor_node=None,         # name of the anchor node (default: 'breast cancer')
+    ),
+    "specificity": dict(
+        **DATA_SETTINGS, **MODEL_SETTINGS,
+        out="../results/specificity",
+        emb_mode="mix",
+        configs=list(an.SPECIFICITY_CONFIGS),
+    ),
+    "normal-ref": dict(
+        **DATA_SETTINGS, **MODEL_SETTINGS,
+        out="../results/normal_ref",
+        emb_mode="mix",
+        configs=list(an.NORMAL_REF_CONFIGS),  # see analysis.NORMAL_REF_CONFIGS
+        align_normals=True,       # remove the global tumour / normal offset (separate normalisations)
+    ),
+    "compare": dict(
+        **DATA_SETTINGS, **MODEL_SETTINGS,
+        out="../results/compare",
+        emb_mode="mix",
+        drug_pool="all",
+        cv=False,                 # add the subtype CV for every step (slow)
+        n_splits=5,
+    ),
+    "signature-size": dict(
+        **DATA_SETTINGS,
+        out="../results/signature_size",
+        ks=[10, 25, 50, 100, 200, 500, 1000, 2000, 5000],
+        graph=False,              # add signature -> graph (PageRank, slower)
+        graph_ks=[25, 50, 100, 200, 500],
+        n_splits=5,
+        min_expr=0.0,
+    ),
+    "signature-validation": dict(
+        **DATA_SETTINGS,
+        out="../results/signature_validation",
+        k=100,
+        min_expr=0.0,             # e.g. 0.25, 0.5
+        target="breast",
+    ),
+    "experiments": dict(
+        **DATA_SETTINGS, **{key: v for key, v in MODEL_SETTINGS.items() if key != "k"},
+        out="../results/experiments",
+        ks=[50, 100, 200],
+    ),
+    "anchor-grid": dict(
+        **DATA_SETTINGS, **MODEL_SETTINGS,
+        out="../results/anchor_grid",
+        lams=[0, 0.25, 0.5, 1, 2],
+        emb_modes=list(an.EMB_MODES),
+        top=20,                   # size of the top-N lists for the overlap
+        n_splits=5,
+        anchor_node=None,
+    ),
+    "decoder": dict(
+        data_dir="../Data",
+        target="breast",
+        n_random=200,
+        out="../results/decoder",
+    ),
+    "summary": dict(
+        results="../results",
+        out="../figures/summary",
+    ),
+}
 
-    p = sub.add_parser("specificity", help="is the prediction specific to the patient?")
-    add_data_args(p, out="../results/specificity")
-    add_model_args(p)
-    p.add_argument("--emb-mode", default="mix", choices=["genes", "diseases", "mix"])
-    p.add_argument("--configs", nargs="+", default=list(an.SPECIFICITY_CONFIGS), choices=list(an.SPECIFICITY_CONFIGS))
-    p.set_defaults(func=cmd_specificity)
-
-    p = sub.add_parser("compare", help="before / after comparison")
-    add_data_args(p, out="../results/compare")
-    add_model_args(p)
-    p.add_argument("--emb-mode", default="mix", choices=["genes", "diseases", "mix"])
-    p.add_argument("--drug-pool", default="all", choices=["all", "indicated"])
-    p.add_argument("--cv", action="store_true", help="add the subtype CV for every step (slow)")
-    p.add_argument("--n-splits", type=int, default=5)
-    p.set_defaults(func=cmd_compare)
-
-    p = sub.add_parser("signature-size", help="signature size")
-    add_data_args(p, out="../results/signature_size")
-    p.add_argument("--ks", type=int, nargs="+", default=[10, 25, 50, 100, 200, 500, 1000, 2000, 5000])
-    p.add_argument("--graph", action="store_true", help="add signature -> graph (PageRank, slower)")
-    p.add_argument("--graph-ks", type=int, nargs="+", default=[25, 50, 100, 200, 500])
-    p.add_argument("--n-splits", type=int, default=5)
-    p.add_argument("--min-expr", type=float, default=0.0)
-    p.set_defaults(func=cmd_signature_size)
-
-    p = sub.add_parser("signature-validation", help="does the signature talk about breast cancer?")
-    add_data_args(p, out="../results/signature_validation")
-    p.add_argument("--k", type=int, default=100)
-    p.add_argument("--min-expr", type=float, default=0.0,
-                   help="exclude the genes whose mean expression is under this quantile (e.g. 0.25, 0.5)")
-    p.add_argument("--target", default="breast")
-    p.set_defaults(func=cmd_signature_validation)
-
-    p = sub.add_parser("experiments", help="hyperparameter grid")
-    add_data_args(p, out="../results/experiments")
-    add_model_args(p, k=False)
-    p.add_argument("--ks", type=int, nargs="+", default=[50, 100, 200])
-    p.set_defaults(func=cmd_experiments)
-
-    p = sub.add_parser("anchor-grid", help="anchored variant: anchor x lam x pseudo-disease")
-    add_data_args(p, out="../results/anchor_grid")
-    add_model_args(p)
-    p.add_argument("--lams", type=float, nargs="+", default=[0, 0.25, 0.5, 1, 2])
-    p.add_argument("--emb-modes", nargs="+", default=list(an.EMB_MODES), choices=an.EMB_MODES)
-    p.add_argument("--top", type=int, default=20, help="size of the top-N lists for the overlap")
-    p.add_argument("--n-splits", type=int, default=5)
-    p.add_argument("--anchor-node", default=None)
-    p.set_defaults(func=cmd_anchor_grid)
-
-    p = sub.add_parser("decoder", help="decoder diagnostic (real data only)")
-    p.add_argument("--data-dir", default="../Data")
-    p.add_argument("--target", default="breast")
-    p.add_argument("--n-random", type=int, default=200)
-    p.add_argument("--out", default="../results/decoder")
-    p.set_defaults(func=cmd_decoder)
-
-    p = sub.add_parser("summary", help="summary figures from the CSV files")
-    p.add_argument("--results", default="../results")
-    p.add_argument("--out", default="../figures/summary")
-    p.set_defaults(func=cmd_summary)
-    return parser
-
-
-def main(argv=None):
-    """
-    Parse the command line and run the chosen command ('run' by default).
-    ---
-    Input:
-    - argv (type:list or None): Arguments (None = sys.argv[1:])
-    ---
-    Output:
-    - None
-    """
-    argv = list(sys.argv[1:] if argv is None else argv)
-    parser = build_parser()
-    commands = set(parser._subparsers._group_actions[0].choices)
-    if not argv or (argv[0] not in commands and argv[0] not in ("-h", "--help")):
-        argv = ["run"] + argv  # 'python main.py --synthetic' = 'python main.py run --synthetic'
-    args = parser.parse_args(argv)
-    args.func(args)
+ACTION_FUNCTIONS = {
+    "run": cmd_run,
+    "specificity": cmd_specificity,
+    "normal-ref": cmd_normal_ref,
+    "compare": cmd_compare,
+    "signature-size": cmd_signature_size,
+    "signature-validation": cmd_signature_validation,
+    "experiments": cmd_experiments,
+    "anchor-grid": cmd_anchor_grid,
+    "decoder": cmd_decoder,
+    "summary": cmd_summary,
+}
 
 
+#############################
+#------------ Run the action demanded --------------------#
+#############################
 if __name__ == "__main__":
-    main()
+    if action == "none":
+        print("No action demanded. Please refer to the README.md file in the root directory of the project.")
+    else:
+        if synthetic and action in ("decoder", "summary"):
+            print(f"Note: --synthetic is ignored by '{action}'.")
+        ACTION_FUNCTIONS[action](argparse.Namespace(**ACTION_SETTINGS[action]))

@@ -196,6 +196,31 @@ def load_omics(brca_dir, names=("transcriptomics",)) -> dict:
     return out
 
 
+def load_normals(data_dir, names=("transcriptomics",)) -> dict:
+    """
+    Load the healthy (normal tissue) omics pickles: <data_dir>/normal_<omics>.pkl.
+    Same format as load_omics (expr = samples x features, indexed by patient barcode).
+    Omics without a normal file are skipped.
+    ---
+    Input:
+    - data_dir (type:pathlib.Path or str): Folder containing normal_<omics>.pkl (e.g. ../Data)
+    - names (type:tuple): Omics names, e.g. ('transcriptomics',)
+    ---
+    Output:
+    - normals(type:dict): Omics name -> {'expr': DataFrame, 'meta': DataFrame}
+    """
+    out = {}
+    for n in names:
+        path = Path(data_dir) / f"normal_{n}.pkl"
+        if not path.exists():
+            print(f"⚠️ {path} absent : pas de tissu normal pour '{n}'")
+            continue
+        d = load_pkl(path)
+        out[n] = {"expr": d["expr"], "meta": d["meta"]}
+        print(f"✔ normal_{n:<16} expr={d['expr'].shape}")
+    return out
+
+
 #############################
 #------------ Synthetic dataset (tests the whole chain without real data) --------------------#
 #############################

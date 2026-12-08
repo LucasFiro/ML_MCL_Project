@@ -49,7 +49,7 @@ class SignatureExtractor:
     - None
     """
 
-    def __init__(self, k: int = 100, mode: str = "abs", min_expr: float = 0.0):
+    def __init__(self, k: int = 100, mode: str = "abs", min_expr: float = 0.0, std_floor_q: float = 0.0):
         """
         Store the settings. Lowly expressed genes have skewed distributions that give them
     extreme z-scores in a few patients: min_expr can exclude them.
@@ -58,13 +58,17 @@ class SignatureExtractor:
         - k (type:int): Signature size
         - mode (type:str): 'abs', 'up' or 'down'
         - min_expr (type:float): Expression quantile in [0, 1) under which genes are excluded
+        - std_floor_q (type:float): The reference std of every gene is raised to at least this
+          quantile of all the stds (0 = no floor). Useful with a small, homogeneous reference
+          (normal tissue): a gene almost constant in healthy tissue would get huge z-scores.
         ---
         Output:
         - None
         """
         assert mode in ("abs", "up", "down")
         assert 0.0 <= min_expr < 1.0
-        self.k, self.mode, self.min_expr = k, mode, min_expr
+        assert 0.0 <= std_floor_q < 1.0
+        self.k, self.mode, self.min_expr, self.std_floor_q = k, mode, min_expr, std_floor_q
 
     def fit(self, X: np.ndarray):
         """
@@ -77,6 +81,8 @@ class SignatureExtractor:
         - self(type:SignatureExtractor): The fitted extractor
         """
         _, self.mean_, self.std_ = zscore(X)
+        if getattr(self, "std_floor_q", 0.0) > 0:
+            self.std_ = np.maximum(self.std_, np.quantile(self.std_, self.std_floor_q))
         self.keep_ = self.mean_ >= np.quantile(self.mean_, self.min_expr) if self.min_expr > 0 \
             else np.ones(X.shape[1], dtype=bool)
         return self
@@ -666,7 +672,7 @@ class ImprovedPatientToDrugModel(PatientToDrugModel):
     """
 
     def __init__(self, *args, X_ref: np.ndarray | None = None, min_disease_genes: int = 0,
-                 drug_correct: str = "none", n_drug_null: int = 2000, **kwargs):
+                 drug_correct: str = "none", n_drug_null: int = 2000, std_floor_q: float = 0.0, **kwargs):
         """
         Store the extra settings and pass the others to PatientToDrugModel.
         ---
@@ -676,6 +682,7 @@ class ImprovedPatientToDrugModel(PatientToDrugModel):
         - min_disease_genes (type:int): Minimum number of genes of a ranked disease
         - drug_correct (type:str): 'none' or 'null_z'
         - n_drug_null (type:int): Number of random diseases for drug_correct
+        - std_floor_q (type:float): Floor of the reference std (quantile), see SignatureExtractor
         - **kwargs (type:dict): Keyword arguments of PatientToDrugModel
         ---
         Output:
@@ -685,6 +692,7 @@ class ImprovedPatientToDrugModel(PatientToDrugModel):
         assert drug_correct in DRUG_CORRECT_MODES, f"drug_correct doit être dans {DRUG_CORRECT_MODES}"
         self.X_ref, self.min_disease_genes = X_ref, min_disease_genes
         self.drug_correct, self.n_drug_null = drug_correct, n_drug_null
+        self.extractor.std_floor_q = std_floor_q
 
     def fit(self, X: np.ndarray, X_ref: np.ndarray | None = None):
         # Before super().fit: _fit_null / _fit_center already call disease_scores (hence the mask)

@@ -74,9 +74,9 @@ LITERATURE_GENES = sorted(set(PAM50_GENES + DRIVER_GENES))
 
 # Settings of the original and improved versions (options of main.py run)
 ORIGINAL = {"zref": "cohort", "tumor_only": False, "sig_mode": "abs", "alpha": 0.15,
-            "min_disease_genes": 0, "drug_correct": "none"}
+            "min_disease_genes": 0, "drug_correct": "none", "std_floor_q": 0.0}
 IMPROVED = {"zref": "normal", "tumor_only": True, "sig_mode": "up", "alpha": 0.5,
-            "min_disease_genes": 5, "drug_correct": "null_z"}
+            "min_disease_genes": 5, "drug_correct": "null_z", "std_floor_q": 0.1}
 
 
 def is_original(args) -> bool:
@@ -1220,6 +1220,7 @@ STEPS = [
     ("original", {}),
     ("tumeurs seules", {"tumor_only": True}),
     ("réf. tissu normal", {"zref": "normal"}),
+    ("plancher σ normal", {"std_floor_q": 0.1}),
     ("gènes sur-exprimés", {"sig_mode": "up"}),
     ("PPR α = 0.5", {"alpha": 0.5}),
     ("maladies ≥ 5 gènes", {"min_disease_genes": 5}),
@@ -1244,7 +1245,7 @@ def cumulative_configs(has_normals: bool, has_ref: bool):
             print(f"  étape '{name}' sautée : aucun échantillon de tissu normal parmi les patientes")
             cfg.update(change)
             continue
-        if "zref" in change and not has_ref:
+        if ("zref" in change or "std_floor_q" in change) and not has_ref:
             print(f"  étape '{name}' sautée : pas assez de tissu normal pour servir de référence")
             continue
         cfg.update(change)
@@ -1419,7 +1420,8 @@ def permutation_p(y, score, n_perm=1000, seed=0):
     return (1 + (null >= obs).sum()) / (1 + n_perm), float(np.percentile(null, 95))
 
 
-def specificity_metrics(model, X, labels, dis_targets, drg_targets, breast_pos, seed=0) -> pd.DataFrame:
+def specificity_metrics(model, X, labels, dis_targets, drg_targets, breast_pos, seed=0,
+                        preds: dict | None = None) -> pd.DataFrame:
     """
     AUROC (+ CI, + permutation p for the real signatures) of every target, real and controls.
     ---
@@ -1431,13 +1433,15 @@ def specificity_metrics(model, X, labels, dis_targets, drg_targets, breast_pos, 
     - drg_targets (type:list): Output of drug_targets
     - breast_pos (type:numpy.ndarray): Positions of the 'breast' diseases
     - seed (type:int): Random seed
+    - preds (type:dict or None): Condition -> output of model.predict, if already computed
     ---
     Output:
     - res(type:pandas.DataFrame): One row per target and condition
     """
+    if preds is None:
+        preds = {c: model.predict(X, seeds=s) for c, s in null_conditions(model, X, seed).items()}
     rows = []
-    for cond, seeds in null_conditions(model, X, seed).items():
-        pred = model.predict(X, seeds=seeds)
+    for cond, pred in preds.items():
         D, M = pred["disease_scores"], pred["drug_scores"]
         tasks = [("1. maladie", n, sts, column_ranks(D, pos).min(axis=1)) for n, sts, pos in dis_targets]
         tasks += [("2. médicament", n, sts, np.median(column_ranks(M, pos), axis=1)) for n, sts, pos in drg_targets]
@@ -1484,3 +1488,105 @@ def specificity_verdicts(res: pd.DataFrame) -> pd.DataFrame:
                     "p permutation": f"{real['perm_p']:.3f}",
                     "spécifique ?": "OUI" if ok else "non"})
     return pd.DataFrame(out)
+
+
+#############################
+#------------ 14. Healthy tissue as reference (Data/normal_<omics>.pkl) --------------------#
+#############################
+# Original version: z-scores relative to the cohort. Every patient has breast cancer, so what
+# ALL tumours share (what makes them breast cancers) disappears from the signature; only what
+# distinguishes a patient from the other patients is left.
+# With healthy breast tissue as reference, the signature = what is abnormal in THIS tumour
+# compared to a healthy breast. It should (a) contain known breast cancer genes, (b) send the
+# PageRank towards 'breast' diseases, (c) rank breast cancer drugs higher, (d) keep the subtype
+# information (Her2 -> ERBB2 up, luminal -> ESR1 kept, basal -> ESR1 lost ...).
+# Every configuration is compared with the same 3 null controls as elsewhere.
+NORMAL_REF_CONFIGS = {
+    "cohorte (original)": {"ref": "cohort", "sig_mode": "abs"},
+    "cohorte + corrections": {"ref": "cohort", "sig_mode": "abs", "min_disease_genes": 5, "drug_correct": "null_z"},
+    "normal |z|": {"ref": "normal", "sig_mode": "abs", "std_floor_q": 0.1},
+    "normal ↑": {"ref": "normal", "sig_mode": "up", "std_floor_q": 0.1},
+    "normal ↑ + corrections": {"ref": "normal", "sig_mode": "up", "std_floor_q": 0.1, "min_disease_genes": 5,
+                               "drug_correct": "null_z"},
+}
+# Marker genes shown per subtype (gene, group)
+MARKER_GENES = [("ERBB2", "HER2"), ("GRB7", "HER2"), ("ESR1", "luminal"), ("PGR", "luminal"),
+                ("FOXA1", "luminal"), ("GATA3", "luminal"), ("KRT5", "basal"), ("KRT14", "basal"),
+                ("FOXC1", "basal"), ("MKI67", "prolifération"), ("BIRC5", "prolifération"),
+                ("CCNB1", "prolifération")]
+
+
+def normal_ref_metrics(model, X, labels, col_nodes, sets: dict, tgt, ref_drugs, dis_t, drg_t, seed=0):
+    """
+    Every metric of one configuration, real signatures vs the null controls, with ONE PageRank
+    per condition: signature content, sub-goal 1 (breast disease), sub-goal 2 (breast drugs),
+    patient specificity (AUROC per subtype target).
+    ---
+    Input:
+    - model (type:PatientToDrugModel): Fitted model
+    - X (type:numpy.ndarray): Expression matrix (patients x genes)
+    - labels (type:numpy.ndarray): Subtype of every patient
+    - col_nodes (type:numpy.ndarray): Global node index of every gene column
+    - sets (type:dict): Reference gene lists (output of reference_sets)
+    - tgt (type:numpy.ndarray): Positions of the target ('breast') diseases
+    - ref_drugs (type:numpy.ndarray): Positions of the reference drugs
+    - dis_t (type:list): Output of disease_targets
+    - drg_t (type:list): Output of drug_targets
+    - seed (type:int): Random seed of the controls
+    ---
+    Output:
+    - summary(type:pandas.DataFrame): One row per condition
+    - per_patient(type:pandas.DataFrame): Best breast disease rank and reference drug rank per patient
+    - spec(type:pandas.DataFrame): Output of specificity_metrics
+    """
+    conditions = null_conditions(model, X, seed)
+    preds = {c: model.predict(X, seeds=s) for c, s in conditions.items()}
+    rows, pp = [], []
+    for cond, pred in preds.items():
+        D, M = pred["disease_scores"], pred["drug_scores"]
+        best = best_target_rank(D, tgt) if len(tgt) else np.full(len(X), np.nan)
+        drug_med = np.median(rank_matrix(M)[:, ref_drugs], axis=1) if len(ref_drugs) else np.full(len(X), np.nan)
+        rows.append({"condition": cond,
+                     **{f"pct_{s}": 100 * float(fractions(conditions[cond], col_nodes, m).mean())
+                        for s, m in sets.items()},
+                     **hit_rate(D, tgt), "breast_rank_median": float(np.median(best)),
+                     **drug_ranks(M, ref_drugs)})
+        pp.append(pd.DataFrame({"condition": cond, "subtype": labels, "best_breast_rank": best,
+                                "ref_drug_rank": drug_med}))
+    spec = specificity_metrics(model, X, labels, dis_t, drg_t, tgt, seed=seed, preds=preds)
+    return pd.DataFrame(rows), pd.concat(pp, ignore_index=True), spec
+
+
+def marker_table(X, labels, gene_names, extractors: dict, markers=MARKER_GENES) -> pd.DataFrame:
+    """
+    For every marker gene and subtype: median z-score with each reference, and % of the
+    patients whose signature contains the gene.
+    ---
+    Input:
+    - X (type:numpy.ndarray): Expression matrix (patients x genes)
+    - labels (type:numpy.ndarray): Subtype of every patient
+    - gene_names (type:numpy.ndarray): Gene symbol of every column
+    - extractors (type:dict): Reference name -> fitted SignatureExtractor (its z-scores and signature)
+    - markers (type:list): (gene, group) pairs
+    ---
+    Output:
+    - table(type:pandas.DataFrame): ref, gene, group, subtype, median_z, pct_in_signature
+    """
+    upper = pd.Series(np.asarray(gene_names).astype(str)).str.upper().to_numpy()
+    groups = [st for st in ["LumA", "LumB", "Her2", "Basal", "Normal"] if st in set(labels)]
+    groups += sorted(set(labels) - set(groups))
+    rows = []
+    for ref, ext in extractors.items():
+        Z = zscore(X, ext.mean_, ext.std_)[0]
+        in_sig = np.zeros(X.shape, dtype=bool)
+        np.put_along_axis(in_sig, ext.transform(X), True, axis=1)
+        for gene, grp in markers:
+            j = np.where(upper == gene)[0]
+            if not len(j):
+                continue
+            for st in groups:
+                m = labels == st
+                rows.append({"ref": ref, "gene": gene, "group": grp, "subtype": st,
+                             "median_z": float(np.median(Z[m, j[0]])),
+                             "pct_in_signature": 100 * float(in_sig[m, j[0]].mean())})
+    return pd.DataFrame(rows)
