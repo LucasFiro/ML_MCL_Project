@@ -1,7 +1,7 @@
 """
 Patient -> diseases -> drugs model, built around the TxGNN graph.
 
-Pipeline (slide 5):
+Pipeline:
   1. SignatureExtractor      : top-k most atypical genes of every patient
   2. personalized_pagerank   : diffusion of these genes to the disease nodes     (method 1)
   3. pseudo_disease_embedding: 512-d embedding of a "pseudo-disease"            (method 2)
@@ -33,9 +33,9 @@ from tools import top_k_indices, unit, zscore
 DEFAULT_PPR_RELATIONS = ("protein_protein", "disease_protein")
 
 
-#############################
+#####################################################
 #------------ 1. Gene signature --------------------#
-#############################
+#####################################################
 class SignatureExtractor:
     """
     Gene signature of every patient: the k genes that differ the most from the reference.
@@ -117,9 +117,9 @@ class SignatureExtractor:
         return np.abs(np.take_along_axis(Z, idx, axis=1))
 
 
-#############################
+#############################################################
 #------------ 2. Diffusion in the graph --------------------#
-#############################
+#############################################################
 @dataclass
 class PPRGraph:
     """
@@ -234,9 +234,9 @@ def personalized_pagerank(graph: PPRGraph, seed_nodes: list, alpha: float = 0.15
     return out
 
 
-#############################
+################################################################################
 #------------ 3. Pseudo-disease embedding & 4. Drug scores --------------------#
-#############################
+################################################################################
 def pseudo_disease_embedding(kg: KnowledgeGraph, graph: PPRGraph, seed_nodes: list,
                              disease_scores: np.ndarray, mode: str = "mix",
                              top_n: int = 10, beta: float = 0.5) -> np.ndarray:
@@ -288,9 +288,9 @@ def score_drugs(kg: KnowledgeGraph, pseudo: np.ndarray, rel: np.ndarray | None =
     return pseudo @ (D * r).T, drug_nodes
 
 
-#############################
+############################################################################################
 #------------ 4 bis. 'indication' relation vector in the TxGNN weights --------------------#
-#############################
+############################################################################################
 # TxGNN scores a (drug, disease) pair with DistMult:
 #     score = sum_k h_drug[k] * w_rel[k] * h_disease[k]
 # The checkpoint stores one w_rel vector per relation type, without saying which is which.
@@ -390,9 +390,9 @@ def indication_vector(kg: KnowledgeGraph, mode: str = "auto"):
     return kg.w_rels[int(best["row"])]
 
 
-#############################
+####################################################################################################
 #------------ 3 bis. Pseudo-disease anchored on a real disease node (optional) --------------------#
-#############################
+####################################################################################################
 ANCHOR_MODES = ("none", "breast", "subtype")
 BREAST_NODE = "breast cancer"
 # PAM50 subtypes whose TxGNN node gives consistent drugs. The others fall back
@@ -463,9 +463,9 @@ def anchored_pseudo(anchor: np.ndarray, pseudo: np.ndarray, center: np.ndarray, 
     return anchor + lam * (pseudo - center) / scale
 
 
-#############################
+##############################################
 #------------ Full model --------------------#
-#############################
+##############################################
 class PatientToDrugModel:
     """
     Patient -> signature -> diseases (PageRank) -> pseudo-disease -> drugs (original version).
@@ -651,9 +651,9 @@ class PatientToDrugModel:
         return {"seeds": seeds, "disease_scores": dis, "pseudo": pseudo,
                 "drug_scores": drugs, "drug_nodes": drug_nodes}
 
-#############################
+###############################################################################################
 #------------ Improved version: subclass, the original class is unchanged --------------------#
-#############################
+###############################################################################################
 DRUG_CORRECT_MODES = ("none", "null_z")
 
 

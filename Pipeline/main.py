@@ -8,6 +8,7 @@ Actions
     specificity           MAIN QUESTION: is the prediction specific to the patient?
     normal-ref            healthy tissue (Data/normal_<omics>.pkl) as z-score reference vs cohort
     bottleneck            at which stage the patient's information is lost (one figure)
+    anchor                anchored variant (real disease node + patient's deviation) vs no anchor
     signature-diag        which genes dominate the normal-reference signatures, and which selection
                           settings bring the marker genes back (then PageRank on the best ones)
     compare               before / after comparison, one improvement at a time
@@ -40,6 +41,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from sklearn.metrics import balanced_accuracy_score
 
 import analysis as an
 import plotting as pl
@@ -52,8 +54,8 @@ from model import (DEFAULT_PPR_RELATIONS, ImprovedPatientToDrugModel, PatientToD
 #------------ Argparser new version hand made --------------------#
 ##########################################################
 #--------------------- Parse command line arguments ------------------#
-ACTIONS = ["run", "specificity", "normal-ref", "signature-diag", "bottleneck", "compare", "signature-size",
-           "decoder", "none"]
+ACTIONS = ["run", "specificity", "normal-ref", "signature-diag", "bottleneck", "anchor", "compare",
+           "signature-size", "decoder", "none"]
 
 parser = argparse.ArgumentParser()
 parser.add_argument(
@@ -62,7 +64,7 @@ parser.add_argument(
     choices=ACTIONS,
     nargs="?",
     default="none",
-    help="Action demanded: 'run', 'specificity', 'normal-ref', 'signature-diag', 'bottleneck', 'compare', "
+    help="Action demanded: 'run', 'specificity', 'normal-ref', 'signature-diag', 'bottleneck', 'anchor', 'compare', "
          "'signature-size', 'decoder', or 'none', for informations about each "
          "functions please refer to the README.md file in the root directory of the project."
 )
@@ -545,6 +547,67 @@ def cmd_bottleneck(args):
 
 
 #############################
+#------------ anchor: anchored variant retested --------------------#
+#############################
+def cmd_anchor(args):
+    """
+    Anchored variant (start from a real disease node, move it with the patient's deviation) vs the
+    pipeline without anchor, with the normal tissue reference. For every anchor and lam: rank of the
+    breast drugs, AUROC anti-HER2 / hormono and similarity of the drug lists, real vs null controls.
+    ---
+    Input:
+    - args (type:argparse.Namespace): Options of the 'anchor' command
+    ---
+    Output:
+    - None
+    """
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    args.zref, args.tumor_only = "normal", True
+    X, labels, _, kg, col_nodes, ref = load_inputs(args, cache_dir(args), with_ref=True)
+    X_ref = ref["X_ref"]
+    if X_ref is None:
+        raise SystemExit("No normal tissue: put normal_<omics>.pkl in the Data/ folder.")
+    graph = build_ppr_graph(kg, DEFAULT_PPR_RELATIONS)
+    rel = indication_vector(kg, args.rel)
+    drug_nodes = kg.nodes_of_type(DRUG)
+    tgt = an.target_diseases(kg.names(graph.disease_nodes), args.target)
+    ref_drugs = an.reference_drugs(kg, graph.disease_nodes, tgt, drug_nodes)
+    print(f"{len(ref_drugs)} médicaments de référence ('{args.target}')")
+    drg_t = an.drug_targets(kg.names(drug_nodes))
+
+    # Base model = best setting so far (normal tissue, over-expressed genes), WITHOUT anchor
+    model = ImprovedPatientToDrugModel(kg, graph, col_nodes, k=args.k, top_n=args.top_n,
+                                       degree_correct=args.degree_correct, emb_mode=args.emb_mode, rel=rel,
+                                       X_ref=X_ref, sig_mode="up", std_floor_q=args.std_floor_q,
+                                       min_disease_genes=args.min_disease_genes,
+                                       drug_correct=args.drug_correct).fit(X)
+    anchors = {"breast cancer": None}
+    if "subtype_pred" in args.anchors:  # honest subtype anchor: PAM50 predicted out of fold, not the true one
+        pred_st = an.predict_subtypes_cv(X, labels, args.n_splits)
+        print(f"Sous-type prédit hors pli : balanced accuracy = "
+              f"{balanced_accuracy_score(labels, pred_st):.3f}")
+        anchors["sous-type prédit"] = pred_st
+    print("\nComparaison des variantes :")
+    summary, spec = an.anchor_comparison(model, X, labels, drg_t, ref_drugs, anchors, args.lams, top=args.top)
+    summary.to_csv(out / "anchor_summary.csv", index=False)
+    spec.to_csv(out / "anchor_specificity.csv", index=False)
+    verdicts = an.specificity_verdicts(spec)
+    verdicts.to_csv(out / "anchor_verdicts.csv", index=False)
+
+    pd.set_option("display.width", 220)
+    print("\nRang médian des médicaments du sein et ressemblance des listes, réel vs contrôles :")
+    shown = summary.assign(lam=summary["lam"].map(lambda v: "-" if pd.isna(v) else f"{v:g}"))
+    piv = shown.pivot_table(index=["anchor", "lam"], columns="condition", values=["median_rank", "list_similarity"],
+                            sort=False)
+    print(piv.round(3).to_string())
+    print("\nVERDICT de spécificité (médicaments) :")
+    print(verdicts.to_string(index=False))
+    print("\nFigure :")
+    pl.fig_anchor(summary, spec, len(drug_nodes), fig_path(args, "anchor.png"))
+
+
+#############################
 #------------ compare: before / after --------------------#
 #############################
 def cmd_compare(args):
@@ -753,6 +816,19 @@ ACTION_SETTINGS = {
         min_disease_genes=3,
         align_normals=True,
     ),
+    "anchor": dict(
+        **DATA_SETTINGS, **MODEL_SETTINGS,
+        out="../results/anchor",
+        emb_mode="mix",
+        anchors=["breast", "subtype_pred"],  # 'breast cancer' node for all, or node of the PREDICTED subtype
+        lams=[0, 0.25, 0.5, 1, 2],           # weight of the patient's deviation (0 = anchor only)
+        std_floor_q=0.1,                     # same base model as bottleneck
+        min_disease_genes=3,
+        drug_correct="null_z",
+        top=20,                              # size of the top-N drug lists
+        n_splits=5,                          # folds of the predicted subtype
+        align_normals=True,
+    ),
     "compare": dict(
         **DATA_SETTINGS, **MODEL_SETTINGS,
         out="../results/compare",
@@ -783,6 +859,7 @@ ACTION_FUNCTIONS = {
     "normal-ref": cmd_normal_ref,
     "signature-diag": cmd_signature_diag,
     "bottleneck": cmd_bottleneck,
+    "anchor": cmd_anchor,
     "compare": cmd_compare,
     "signature-size": cmd_signature_size,
     "decoder": cmd_decoder,

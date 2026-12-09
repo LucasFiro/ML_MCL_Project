@@ -3,18 +3,19 @@ Metrics, null controls and experiments. No file reading and no figure here.
 
 Contents
     0. Constants (reference drugs and genes, settings of the versions)
-    1. Subtype specificity (Jaccard within - between)                   slide 6
-    2. Null controls 1 and 2 (random genes, same-degree genes)          slide 6
+    1. Subtype specificity (Jaccard within - between)
+    2. Null controls 1 and 2 (random genes, same-degree genes)
     3. Degree bias
-    4. Sub-goals 1 and 2: real vs null controls                         slide 4
+    4. Sub-goals 1 and 2: real vs null controls
     5. Cross-validation (predicted PAM50 subtype)
-    6. Signature size                                                   requested by Chaimae
-    7. Does the signature talk about breast cancer? (gene lists)        requested by Chaimae
+    6. Signature size
+    7. Does the signature talk about breast cancer? (gene lists)
     8. Before / after comparison, one improvement at a time
-    9. Patient specificity: AUROC per subtype + 3 controls              main question
+    9. Patient specificity: AUROC per subtype + 3 controls
    10. Healthy tissue as reference
    11. Diagnostic of the signature selection (normal tissue reference)
    12. Where is the patient's information lost? (bottleneck + decoder on real nodes)
+   13. Anchored variant retested (real disease node + patient's deviation)
 """
 from __future__ import annotations
 
@@ -32,7 +33,8 @@ from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
 
 from load_data import DISEASE, GENE, KnowledgeGraph
-from model import PatientToDrugModel, SignatureExtractor, find_disease, known_pairs, score_drugs
+from model import (PatientToDrugModel, SignatureExtractor, anchor_embeddings, anchored_pseudo, find_disease,
+                   known_pairs, score_drugs)
 from tools import (column_ranks, jaccard_from_binary, rank_matrix, spearman, top_k_indices, top_n_binary,
                    zscore)
 
@@ -1186,3 +1188,107 @@ def decoder_real_nodes(kg, ref_drugs, rel, target="breast", n_random=200, nodes=
     rows.append({"input": f"maladie au hasard (médiane de {len(rnd)})", "kind": "hasard",
                  "median_rank": float(np.median(med(kg.embed(rnd))))})
     return pd.DataFrame(rows)
+
+
+###########################################################################################################
+#------------ 13. Anchored variant retested (real disease node + patient's deviation) --------------------#
+###########################################################################################################
+# The bottleneck figure shows that the pseudo-disease behaves like a random disease for the decoder,
+# while some REAL breast nodes rank the breast drugs much better. The anchored variant starts from a
+# real node and moves it with the patient's own deviation:
+#     h_patient = unit(h_anchor) + lam * (pseudo - cohort_mean) / mean_deviation_norm
+# lam = 0: every patient gets the anchor (same drugs for all: good ranks, NO personalisation).
+# The real question: for lam > 0, does the patient's deviation do better than the deviation of
+# random genes (null controls)? The PageRank runs once per condition, the anchors are replayed.
+def predict_subtypes_cv(X: np.ndarray, labels: np.ndarray, n_splits: int = 5, seed: int = 0) -> np.ndarray:
+    """
+    PAM50 subtype predicted from expression OUT OF FOLD (honest anchor: the true PAM50 is not used).
+    ---
+    Input:
+    - X (type:numpy.ndarray): Expression matrix (patients x genes)
+    - labels (type:numpy.ndarray): True subtypes
+    - n_splits (type:int): Number of folds
+    - seed (type:int): Random seed
+    ---
+    Output:
+    - pred(type:numpy.ndarray): Predicted subtype of every patient
+    """
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    clf = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000, C=0.01, class_weight="balanced"))
+    return cross_val_predict(clf, X, labels, cv=skf)
+
+
+def list_similarity(drug_scores: np.ndarray, top: int = 20) -> float:
+    """
+    Mean Jaccard between the top-N drug lists of two different patients (1 = same list for everyone).
+    ---
+    Input:
+    - drug_scores (type:numpy.ndarray): Matrix (patients x drugs)
+    - top (type:int): Size of the top-N lists
+    ---
+    Output:
+    - sim(type:float): Mean Jaccard over the pairs of patients
+    """
+    sim = jaccard_from_binary(top_n_binary(drug_scores, top))
+    return float(sim[~np.eye(len(sim), dtype=bool)].mean())
+
+
+def anchor_comparison(model, X, labels, drg_t, ref_drugs, anchors: dict, lams, seed: int = 0, top: int = 20):
+    """
+    Compare the pipeline without anchor and the anchored variants (every anchor x lam), real
+    signatures vs null controls: rank of the breast drugs, drug specificity (AUROC anti-HER2 /
+    hormono) and similarity of the drug lists between patients.
+    ---
+    Input:
+    - model (type:ImprovedPatientToDrugModel): Fitted model WITHOUT anchor
+    - X (type:numpy.ndarray): Expression matrix (patients x genes)
+    - labels (type:numpy.ndarray): Subtype of every patient
+    - drg_t (type:list): Output of drug_targets
+    - ref_drugs (type:numpy.ndarray): Positions of the reference (breast) drugs
+    - anchors (type:dict): Anchor name -> subtypes used for the anchor (None = 'breast cancer' for all)
+    - lams (type:list): Weights of the patient's deviation
+    - seed (type:int): Random seed of the controls
+    - top (type:int): Size of the top-N drug lists
+    ---
+    Output:
+    - summary(type:pandas.DataFrame): anchor, lam, condition, median_rank, recall@k, list_similarity
+    - spec(type:pandas.DataFrame): Output of specificity_metrics with 'anchor', 'lam' and 'config' columns
+    """
+    preds = {c: model.predict(X, seeds=s) for c, s in null_conditions(model, X, seed).items()}
+    base = preds["real"]["pseudo"]
+    center = base.mean(axis=0)  # centre and scale of the REAL patients, also used for the controls
+    scale = float(np.linalg.norm(base - center, axis=1).mean()) + 1e-12
+
+    def drugs_of(pseudo):
+        """
+        Decoder + the same drug correction as the model.
+        ---
+        Input:
+        - pseudo (type:numpy.ndarray): (Anchored) pseudo-disease embeddings
+        ---
+        Output:
+        - S(type:numpy.ndarray): Drug scores (patients x drugs)
+        """
+        S, _ = score_drugs(model.kg, pseudo, model.rel)
+        if getattr(model, "drug_correct", "none") == "null_z":
+            S = (S - model.drug_mean_) / model.drug_std_
+        return S
+
+    variants = {("sans ancre", np.nan): {c: p["drug_scores"] for c, p in preds.items()}}
+    for a_name, sts in anchors.items():
+        A = anchor_embeddings(model.kg, len(X), sts)
+        for lam in lams:
+            variants[(a_name, lam)] = {c: drugs_of(anchored_pseudo(A, p["pseudo"], center, scale, lam))
+                                       for c, p in preds.items()}
+        print(f"  ancre '{a_name}' : {len(lams)} valeurs de lam faites")
+    rows, specs = [], []
+    for (a_name, lam), Ms in variants.items():
+        for cond, M in Ms.items():
+            rows.append({"anchor": a_name, "lam": lam, "condition": cond, **drug_ranks(M, ref_drugs),
+                         "list_similarity": list_similarity(M, top)})
+        sp = specificity_metrics(model, X, labels, [], drg_t, np.array([], dtype=int), seed=seed,
+                                 preds={c: {"disease_scores": preds[c]["disease_scores"], "drug_scores": M}
+                                        for c, M in Ms.items()})
+        name = a_name if np.isnan(lam) else f"{a_name} λ={lam:g}"
+        specs.append(sp.assign(anchor=a_name, lam=lam, config=name))
+    return pd.DataFrame(rows), pd.concat(specs, ignore_index=True)

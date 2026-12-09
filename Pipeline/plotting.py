@@ -8,6 +8,7 @@ Contents
     4. Patient specificity          (main.py specificity)
     5. Healthy tissue as reference  (main.py normal-ref, signature-diag)
     6. Where is the info lost?      (main.py bottleneck)
+    7. Anchored variant             (main.py anchor)
 """
 from __future__ import annotations
 
@@ -810,6 +811,78 @@ def fig_bottleneck(stages: pd.DataFrame, dec_pipe: pd.DataFrame, dec_nodes: pd.D
               fontsize=7.5, frameon=False, loc="lower right")
     fig.suptitle("Où le pipeline perd-il l'information de la patiente ?", fontweight="bold", x=0.01, ha="left")
     fig.tight_layout(rect=(0, 0, 1, 0.97))
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    print(f"  {path}")
+
+
+#############################
+#------------ 7. Anchored variant (main.py anchor) --------------------#
+#############################
+@_style(**NR_RC)
+def fig_anchor(summary: pd.DataFrame, spec: pd.DataFrame, n_drugs: int, path):
+    """
+    Anchored variant vs pipeline without anchor: one row per anchor, x = lam (weight of the
+    patient's deviation), real signatures vs null controls. Dotted line = pipeline without anchor.
+    ---
+    Input:
+    - summary (type:pandas.DataFrame): Output of analysis.anchor_comparison (summary)
+    - spec (type:pandas.DataFrame): Output of analysis.anchor_comparison (specificity)
+    - n_drugs (type:int): Number of drugs (chance rank = n / 2)
+    - path (type:pathlib.Path or str): Output PNG file
+    ---
+    Output:
+    - None
+    """
+    anchors = [a for a in dict.fromkeys(summary["anchor"]) if a != "sans ancre"]
+    au = spec[spec["auroc"].notna()]
+    targets = list(dict.fromkeys(au["target"]))
+    panels = [("median_rank", "rang médian des médicaments du sein\n(plus bas = mieux)")]
+    panels += [(t, f"AUROC {t}\n(0.5 = pas spécifique)") for t in targets]
+    panels += [("list_similarity", "ressemblance des top-20 entre patientes\n(1 = même liste pour toutes)")]
+    fig, axes = plt.subplots(len(anchors), len(panels), figsize=(4.1 * len(panels), 3.5 * len(anchors) + 0.5),
+                             squeeze=False)
+    for i, a in enumerate(anchors):
+        for j, (col, ylab) in enumerate(panels):
+            ax = axes[i, j]
+            is_auc = col in targets
+            for c, (lab, color) in NR_COND.items():
+                if is_auc:
+                    d = au[(au.anchor == a) & (au.target == col) & (au.condition == c)].sort_values("lam")
+                    y, base = d["auroc"], au[(au.anchor == "sans ancre") & (au.target == col) & (au.condition == c)]
+                else:
+                    d = summary[(summary.anchor == a) & (summary.condition == c)].sort_values("lam")
+                    y, base = d[col], summary[(summary.anchor == "sans ancre") & (summary.condition == c)]
+                ax.plot(d["lam"], y, "o-", color=color, lw=2.2 if c == "real" else 1.5, ms=6 if c == "real" else 5,
+                        label=lab, zorder=3 if c == "real" else 2)
+                if c == "real":
+                    b = base["auroc" if is_auc else col].iloc[0]
+                    ax.axhline(b, color=color, ls=":", lw=1.3, label="sans ancre (réel)")
+                    if is_auc:
+                        ax.fill_between(d["lam"], d["ci_low"], d["ci_high"], color=color, alpha=0.15, lw=0)
+                        for x, yy, pv in zip(d["lam"], d["auroc"], d["perm_p"]):
+                            if pv < 0.05:
+                                ax.text(x, yy + 0.02, "*", ha="center", fontsize=12, color=INK)
+            if col == "median_rank":
+                ax.axhline(n_drugs / 2, color=INK, ls="--", lw=0.8)
+                ax.text(ax.get_xlim()[1], n_drugs / 2, "hasard ", ha="right", va="bottom", fontsize=7.5, color=INK2)
+            if is_auc:
+                ax.axhline(0.5, color=INK, ls="--", lw=0.8)
+                ax.set_ylim(0.25, 1.0)
+            if col == "list_similarity":
+                ax.set_ylim(0, 1.05)
+            ax.grid(color="#e6e6e6", lw=0.6)
+            ax.set_axisbelow(True)
+            ax.set_title(f"ancre « {a} »" if j == 0 else "", fontsize=10)
+            ax.set_ylabel(ylab, fontsize=8.5)
+            if i == len(anchors) - 1:
+                ax.set_xlabel("λ (poids de la déviation de la patiente)")
+    h, lab = axes[0, 0].get_legend_handles_labels()
+    fig.legend(h, lab, loc="lower center", ncol=len(lab), fontsize=8.5, frameon=False)
+    fig.suptitle("Variante ancrée : partir d'un vrai nœud maladie aide-t-il, et la patiente apporte-t-elle "
+                 "plus que des gènes au hasard ?  (* : p < 0.05 ; bande : IC 95 %)",
+                 fontweight="bold", x=0.01, ha="left", fontsize=10)
+    fig.tight_layout(rect=(0, 0.05, 1, 0.95))
     fig.savefig(path, dpi=150)
     plt.close(fig)
     print(f"  {path}")

@@ -1,11 +1,15 @@
 """
 Data preparation: from the raw files to the patients x genes matrix aligned on the graph.
 
-    Ensembl / protein ids  -> gene symbols              (ensembl_to_symbol, protein_to_symbol)
-    one or several omics   -> patients x genes matrix   (build_gene_matrix)
-    genes absent from graph -> removed                  (align_to_kg)
-    tumour / normal tissue -> detected                  (sample_kind)
-    all of the above       -> X, subtypes, graph        (load_inputs: entry point)
+    Description of the steps:
+    1. Translate the identifiers of the omics to their name in the knowledge graph.
+    2. Merge the requested omics into one patients x genes matrix. If asked, the healthy
+       (normal) tissue goes through the same steps and is put on the same scale as the tumours.
+    3. Remove the genes that are not in the knowledge graph.
+    4. Check for each sample if it is a tumour or normal tissue.
+    5. load_inputs does all of the above and returns the expression matrix, the PAM50 labels,
+       the patient identifiers, the knowledge graph, the global node index of every gene column
+       and, if asked, the normal tissue used as reference.
 """
 from __future__ import annotations
 
@@ -18,9 +22,9 @@ import pandas as pd
 from load_data import PAM50, KnowledgeGraph, load_kg, load_normals, load_omics
 
 
-#############################
+####################################################
 #------------ Gene identifiers --------------------#
-#############################
+####################################################
 def strip_ensembl_version(ids) -> pd.Index:
     """
     Remove the version suffix of Ensembl ids ('ENSG00000000003.15' -> 'ENSG00000000003').
@@ -104,9 +108,9 @@ def ensembl_to_symbol(ensembl_ids, cache=None, mapping_csv=None) -> pd.Series:
     return s
 
 
-#############################
+###########################################################
 #------------ Patients x genes matrix --------------------#
-#############################
+###########################################################
 def to_gene_matrix(name: str, expr: pd.DataFrame, mapping: pd.Series | None) -> pd.DataFrame:
     """
     Turn one omics table into a patients x gene symbols matrix.
@@ -183,7 +187,7 @@ def build_gene_matrix(omics: dict, mapping: pd.Series | None = None, normals: di
             if align_normals:
                 off = median_offset(G, N)
                 N = N + off
-                print(f"  {name} : décalage global tumeur - normal = {off:+.3f} (retiré du tissu normal)")
+                print(f"  {name}: global tumour - normal offset = {off:+.3f} (removed from the normal tissue)")
         if len(omics) > 1:  # different scales between omics -> standardise (statistics of the tumours)
             mu, sd = G.mean(), G.std().replace(0, 1)
             G = (G - mu) / sd
@@ -192,7 +196,7 @@ def build_gene_matrix(omics: dict, mapping: pd.Series | None = None, normals: di
         nmats.append(N)
     X = collapse_duplicate_columns(pd.concat(mats, axis=1))
     meta = next(iter(omics.values()))["meta"].loc[patients]
-    print(f"Matrice gènes : {X.shape[0]} patients x {X.shape[1]} gènes")
+    print(f"Gene matrix: {X.shape[0]} patients x {X.shape[1]} genes")
 
     X_norm = None
     if normals and all(N is not None for N in nmats):
@@ -200,7 +204,7 @@ def build_gene_matrix(omics: dict, mapping: pd.Series | None = None, normals: di
         if len(common) >= 10:
             X_norm = collapse_duplicate_columns(pd.concat([N.loc[common] for N in nmats], axis=1))
             X_norm = X_norm.reindex(columns=X.columns)
-            print(f"Tissu normal : {X_norm.shape[0]} échantillons x {X_norm.shape[1]} gènes")
+            print(f"Normal tissue: {X_norm.shape[0]} samples x {X_norm.shape[1]} genes")
         else:
             print(f"⚠️ only {len(common)} normal samples shared by all the omics -> no reference")
     elif normals:
@@ -245,13 +249,13 @@ def align_to_kg(X: pd.DataFrame, kg: KnowledgeGraph):
     """
     lookup = kg.gene_lookup()
     keep = [c for c in X.columns if c in lookup.index]
-    print(f"Gènes retrouvés dans le KG : {len(keep)} / {X.shape[1]}")
+    print(f"Genes found in the KG: {len(keep)} / {X.shape[1]}")
     return X[keep], lookup.loc[keep].to_numpy()
 
 
-#############################
+##########################################################
 #------------ Tumour / normal tissue --------------------#
-#############################
+##########################################################
 def sample_kind(index, meta: pd.DataFrame | None = None) -> np.ndarray:
     """
     Tell for every sample whether it is a tumour, normal tissue or unknown.
@@ -276,9 +280,9 @@ def sample_kind(index, meta: pd.DataFrame | None = None) -> np.ndarray:
     return np.where(code.between(10, 19), "normal", np.where(code.between(1, 9), "tumor", "unknown"))
 
 
-#############################
+###############################################
 #------------ Entry point --------------------#
-#############################
+###############################################
 def load_inputs(args, out: Path, with_ref: bool = False):
     """
     Load the graph and the omics and return everything the experiments need.
@@ -319,7 +323,7 @@ def load_inputs(args, out: Path, with_ref: bool = False):
     kinds = sample_kind(X_df.index, meta)
     normal = kinds == "normal"
     keep = pd.notna(labels)
-    print(f"Types d'échantillons : {pd.Series(kinds).value_counts().to_dict()}")
+    print(f"Sample types: {pd.Series(kinds).value_counts().to_dict()}")
     if (normal & keep).any() and not tumor_only:
         print(f"⚠️ {int((normal & keep).sum())} NORMAL TISSUE samples are treated as patients "
               f"(with the PAM50 of the tumour). Use tumor_only=True or zref='normal'.")
@@ -330,15 +334,15 @@ def load_inputs(args, out: Path, with_ref: bool = False):
     if zref == "normal":
         if X_norm is not None:  # separate files have priority: they are the matched healthy tissue
             X_ref = X_norm.to_numpy(dtype=np.float32)
-            print(f"Référence des z-scores : {len(X_ref)} échantillons de tissu normal (fichiers normal_*.pkl)")
+            print(f"Z-score reference: {len(X_ref)} normal tissue samples (normal_*.pkl files)")
         elif normal.sum() >= 10:
             X_ref = X_df.to_numpy(dtype=np.float32)[normal]
-            print(f"Référence des z-scores : {len(X_ref)} échantillons de tissu normal")
+            print(f"Z-score reference: {len(X_ref)} normal tissue samples")
         else:
             print(f"⚠️ zref='normal': only {int(normal.sum())} normal samples -> reference = cohort")
     X, labels = X_df.to_numpy(dtype=np.float32)[keep], labels[keep].astype(str)
     counts = {k: int(v) for k, v in pd.Series(labels).value_counts().items()}
-    print(f"{len(labels)} patientes | {X.shape[1]} gènes | sous-types : {counts}")
+    print(f"{len(labels)} patients | {X.shape[1]} genes | subtypes: {counts}")
 
     res = (X, labels, X_df.index[keep], kg, col_nodes)
     if not with_ref:
