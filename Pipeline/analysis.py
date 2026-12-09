@@ -3,29 +3,27 @@ Metrics, null controls and experiments. No file reading and no figure here.
 
 Contents
     0. Constants (reference drugs and genes, settings of the versions)
-    1. Subtype specificity + control 3 (permutation)                    slide 6
+    1. Subtype specificity (Jaccard within - between)                   slide 6
     2. Null controls 1 and 2 (random genes, same-degree genes)          slide 6
-    3. Degree bias, expected drugs
+    3. Degree bias
     4. Sub-goals 1 and 2: real vs null controls                         slide 4
-    5. Personalisation (right drug for the right patient)
-    6. Cross-validation (predicted PAM50 subtype)
-    7. Anchored variant (anchor + patient's own deviation)
-    8. Hyperparameter grid (k, degree correction, top_n, pseudo-disease)
-    9. Signature size                                                   requested by Chaimae
-   10. Does the signature talk about breast cancer?                     requested by Chaimae
-   11. Decoder diagnostic
-   12. Before / after comparison, one improvement at a time
-   13. Patient specificity: AUROC per subtype + 3 controls              main question
+    5. Cross-validation (predicted PAM50 subtype)
+    6. Signature size                                                   requested by Chaimae
+    7. Does the signature talk about breast cancer? (gene lists)        requested by Chaimae
+    8. Before / after comparison, one improvement at a time
+    9. Patient specificity: AUROC per subtype + 3 controls              main question
+   10. Healthy tissue as reference
+   11. Diagnostic of the signature selection (normal tissue reference)
+   12. Where is the patient's information lost? (bottleneck + decoder on real nodes)
 """
 from __future__ import annotations
 
-import argparse
 import warnings
 from itertools import product
 
 import numpy as np
 import pandas as pd
-from scipy.stats import rankdata, spearmanr
+from scipy.stats import rankdata
 from sklearn.linear_model import LogisticRegression, LogisticRegressionCV
 from sklearn.metrics import balanced_accuracy_score, f1_score, roc_auc_score
 from sklearn.model_selection import StratifiedKFold, cross_val_predict
@@ -33,26 +31,17 @@ from sklearn.pipeline import make_pipeline
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
 
-from load_data import DISEASE, DRUG, GENE, KnowledgeGraph
-from model import (BREAST_NODE, DEGREE_MODES, PatientToDrugModel,
-                   SignatureExtractor, anchor_embeddings, anchored_pseudo, find_disease, known_pairs,
-                   pseudo_disease_embedding, score_drugs)
+from load_data import DISEASE, GENE, KnowledgeGraph
+from model import PatientToDrugModel, SignatureExtractor, find_disease, known_pairs, score_drugs
 from tools import (column_ranks, jaccard_from_binary, rank_matrix, spearman, top_k_indices, top_n_binary,
                    zscore)
 
 warnings.filterwarnings("ignore", category=FutureWarning)  # sklearn deprecation notices, no effect here
 
 
-#############################
+################################################
 #------------ 0. Constants --------------------#
-#############################
-# Expected drugs per subtype (general clinical knowledge): simple sanity check.
-# Names must match node_name in node.csv (case insensitive).
-EXPECTED_DRUGS_BRCA = {
-    "Her2": ["Trastuzumab", "Lapatinib", "Pertuzumab", "Neratinib"],
-    "LumA": ["Tamoxifen", "Letrozole", "Anastrozole", "Exemestane", "Fulvestrant"],
-    "LumB": ["Tamoxifen", "Letrozole", "Anastrozole", "Exemestane", "Fulvestrant"],
-}
+################################################
 # Drug groups -> subtypes in which they should rank higher.
 DRUG_GROUPS_BRCA = {
     "antiHER2": (["Trastuzumab", "Pertuzumab", "Lapatinib", "Neratinib", "Tucatinib"], ["Her2"]),
@@ -93,9 +82,9 @@ def is_original(args) -> bool:
     return all(getattr(args, k, v) == v for k, v in ORIGINAL.items())
 
 
-#############################
-#------------ 1. Subtype specificity + control 3 --------------------#
-#############################
+#####################################################################################
+#------------ 1. Subtype specificity (Jaccard within - between) --------------------#
+#####################################################################################
 def _specificity_from_sim(sim: np.ndarray, labels: np.ndarray) -> float:
     """
     Mean Jaccard within subtypes minus mean Jaccard between subtypes.
@@ -112,59 +101,9 @@ def _specificity_from_sim(sim: np.ndarray, labels: np.ndarray) -> float:
     return float(sim[same & off_diag].mean() - sim[~same].mean())
 
 
-def subtype_similarity(scores: np.ndarray, labels: np.ndarray, n: int = 10):
-    """
-    Subtype x subtype matrix of mean Jaccard between top-n lists, and a specificity score.
-    ---
-    Input:
-    - scores (type:numpy.ndarray): Matrix (patients x items) of scores
-    - labels (type:numpy.ndarray): Subtype of every patient
-    - n (type:int): Size of the top-n lists
-    ---
-    Output:
-    - mat(type:pandas.DataFrame): Mean Jaccard between subtypes
-    - spec(type:float): Within minus between subtype Jaccard
-    """
-    sim = jaccard_from_binary(top_n_binary(scores, n))
-    groups = pd.unique(labels)
-    mat = pd.DataFrame(index=groups, columns=groups, dtype=float)
-    for a in groups:
-        for b in groups:
-            block = sim[np.ix_(labels == a, labels == b)]
-            if a == b:
-                block = block[~np.eye(len(block), dtype=bool)] if len(block) > 1 else np.array([np.nan])
-            mat.loc[a, b] = np.nanmean(block)
-    return mat, _specificity_from_sim(sim, labels)
-
-
-def permutation_null(scores: np.ndarray, labels: np.ndarray, n: int = 10, n_perm: int = 200, seed: int = 0):
-    """
-    Control 3 ('selection shuffle'): signatures shuffled between patients. As the PageRank is
-    deterministic, this is the same as shuffling the subtype labels.
-    ---
-    Input:
-    - scores (type:numpy.ndarray): Matrix (patients x diseases) of scores
-    - labels (type:numpy.ndarray): Subtype of every patient
-    - n (type:int): Size of the top-n lists
-    - n_perm (type:int): Number of permutations
-    - seed (type:int): Random seed
-    ---
-    Output:
-    - obs(type:float): Observed specificity
-    - null(type:numpy.ndarray): Specificities obtained with shuffled labels
-    - p(type:float): Permutation p-value
-    """
-    rng = np.random.default_rng(seed)
-    sim = jaccard_from_binary(top_n_binary(scores, n))
-    obs = _specificity_from_sim(sim, labels)
-    null = np.array([_specificity_from_sim(sim, rng.permutation(labels)) for _ in range(n_perm)])
-    p = (1 + (null >= obs).sum()) / (1 + n_perm)
-    return obs, null, p
-
-
-#############################
+############################################################
 #------------ 2. Null controls 1 and 2 --------------------#
-#############################
+############################################################
 def make_null_seeds(kind: str, real_seeds: list, col_nodes: np.ndarray, col_degree: np.ndarray,
                     seed: int = 0, n_bins: int = 20) -> list:
     """
@@ -219,9 +158,9 @@ def null_conditions(model, X, seed: int = 0, pool_from_keep: bool = True) -> dic
                              for k in ("random", "degree_matched")}}
 
 
-#############################
-#------------ 3. Degree bias and expected drugs --------------------#
-#############################
+##################################################
+#------------ 3. Degree bias --------------------#
+##################################################
 def disease_frequency(disease_scores: np.ndarray, disease_names: np.ndarray, disease_degree: np.ndarray,
                       n: int = 10) -> pd.DataFrame:
     """
@@ -254,39 +193,9 @@ def degree_bias(freq_df: pd.DataFrame) -> float:
     return spearman(freq_df["freq_in_top"], freq_df["degree"])
 
 
-def expected_drug_ranks(drug_scores: np.ndarray, drug_names: np.ndarray, labels: np.ndarray,
-                        expected: dict) -> pd.DataFrame:
-    """
-    Median rank (1 = best) of the expected drugs per subtype, compared with the other patients.
-    ---
-    Input:
-    - drug_scores (type:numpy.ndarray): Matrix (patients x drugs)
-    - drug_names (type:numpy.ndarray): Name of every drug
-    - labels (type:numpy.ndarray): Subtype of every patient
-    - expected (type:dict): Subtype -> expected drug names
-    ---
-    Output:
-    - ranks(type:pandas.DataFrame): n_found, median_rank, median_rank_other per subtype
-    """
-    ranks = rank_matrix(drug_scores)
-    lower = np.char.lower(drug_names.astype(str))
-    rows = []
-    for st, drugs in expected.items():
-        cols = [np.where(lower == d.lower())[0] for d in drugs]
-        cols = np.concatenate([c for c in cols if len(c)]) if any(len(c) for c in cols) else np.array([], int)
-        if len(cols) == 0:
-            rows.append({"subtype": st, "n_found": 0, "median_rank": np.nan, "median_rank_other": np.nan})
-            continue
-        mask = labels == st
-        rows.append({"subtype": st, "n_found": len(cols),
-                     "median_rank": float(np.median(ranks[mask][:, cols])),
-                     "median_rank_other": float(np.median(ranks[~mask][:, cols])) if (~mask).any() else np.nan})
-    return pd.DataFrame(rows).set_index("subtype")
-
-
-#############################
+###############################################################################
 #------------ 4. Sub-goals 1 and 2: real vs null controls --------------------#
-#############################
+###############################################################################
 def target_diseases(disease_names: np.ndarray, pattern: str = "breast") -> np.ndarray:
     """
     Positions (disease score columns) whose name contains a pattern.
@@ -342,22 +251,6 @@ def hit_rate(scores: np.ndarray, target_pos: np.ndarray, ks=(3, 5, 10)) -> dict:
     return out
 
 
-def indicated_drugs(kg: KnowledgeGraph, drug_nodes: np.ndarray, relation: str = "indication") -> np.ndarray:
-    """
-    Positions of the drugs that have at least one relation edge to any disease.
-    ---
-    Input:
-    - kg (type:KnowledgeGraph): Knowledge graph
-    - drug_nodes (type:numpy.ndarray): Global index of every drug column
-    - relation (type:str): Relation, e.g. 'indication'
-    ---
-    Output:
-    - pos(type:numpy.ndarray): Positions of the indicated drugs
-    """
-    with_ind = np.unique(known_pairs(kg, relation)[:, 0])
-    return np.where(np.isin(drug_nodes, with_ind))[0]
-
-
 def drug_ranks(scores: np.ndarray, ref_pos: np.ndarray, ks=(10, 50, 100), pool: np.ndarray | None = None) -> dict:
     """
     Median rank (1 = best) of the reference drugs and mean recall@k over patients.
@@ -383,8 +276,7 @@ def drug_ranks(scores: np.ndarray, ref_pos: np.ndarray, ks=(10, 50, 100), pool: 
     return out
 
 
-def evaluate_vs_nulls(model, X: np.ndarray, target_pattern: str = "breast", seed: int = 0, subtypes=None,
-                      drug_pool: str = "all") -> pd.DataFrame:
+def evaluate_vs_nulls(model, X: np.ndarray, target_pattern: str = "breast", seed: int = 0) -> pd.DataFrame:
     """
     One row per condition (real + null controls) with the metrics of sub-goals 1 and 2.
     ---
@@ -393,8 +285,6 @@ def evaluate_vs_nulls(model, X: np.ndarray, target_pattern: str = "breast", seed
     - X (type:numpy.ndarray): Expression matrix (patients x genes)
     - target_pattern (type:str): Pattern of the target diseases
     - seed (type:int): Random seed of the controls
-    - subtypes (type:numpy.ndarray or None): Subtypes (anchored variant only)
-    - drug_pool (type:str): 'all' or 'indicated'
     ---
     Output:
     - table(type:pandas.DataFrame): Metrics indexed by condition
@@ -404,116 +294,21 @@ def evaluate_vs_nulls(model, X: np.ndarray, target_pattern: str = "breast", seed
     tgt = target_diseases(dis_names, target_pattern)
     print(f"{len(tgt)} target diseases matching '{target_pattern}'")
 
-    rows, ref, pool = [], None, None
+    rows, ref = [], None
     for cond, seeds in conditions.items():
-        pred = model.predict(X, seeds=seeds, subtypes=subtypes)
+        pred = model.predict(X, seeds=seeds)
         if ref is None:
             ref = reference_drugs(model.kg, model.graph.disease_nodes, tgt, pred["drug_nodes"])
             print(f"{len(ref)} reference drugs (indications of the target diseases)")
-            if drug_pool == "indicated":  # rank only among the drugs that treat a disease
-                pool = indicated_drugs(model.kg, pred["drug_nodes"])
-            print(f"drugs ranked: {len(pred['drug_nodes']) if pool is None else len(pool)} ({drug_pool})")
         rows.append({"condition": cond,
                      **hit_rate(pred["disease_scores"], tgt),
-                     **drug_ranks(pred["drug_scores"], ref, pool=pool)})
+                     **drug_ranks(pred["drug_scores"], ref)})
     return pd.DataFrame(rows).set_index("condition").round(3)
 
 
-#############################
-#------------ 5. Personalisation --------------------#
-#############################
-def group_shift(ranks: np.ndarray, drug_names: np.ndarray, labels: np.ndarray, groups: dict) -> dict:
-    """
-    For every drug group: median rank in the targeted patients, in the others, and their
-    difference (> 0 = the group is better ranked in the targeted patients).
-    ---
-    Input:
-    - ranks (type:numpy.ndarray): Matrix (patients x drugs) of ranks
-    - drug_names (type:numpy.ndarray): Name of every drug
-    - labels (type:numpy.ndarray): Subtype of every patient
-    - groups (type:dict): Group -> (drug names, targeted subtypes)
-    ---
-    Output:
-    - shifts(type:dict): <group>_rank_in, <group>_rank_out, <group>_shift
-    """
-    lower = np.char.lower(np.asarray(drug_names).astype(str))
-    labels = np.asarray(labels)
-    out = {}
-    for g, (drugs, sts) in groups.items():
-        cols = np.where(np.isin(lower, [d.lower() for d in drugs]))[0]
-        mask = np.isin(labels, sts)
-        if len(cols) == 0 or not mask.any() or mask.all():
-            out.update({f"{g}_rank_in": np.nan, f"{g}_rank_out": np.nan, f"{g}_shift": np.nan})
-            continue
-        r_in = float(np.median(ranks[mask][:, cols]))
-        r_out = float(np.median(ranks[~mask][:, cols]))
-        out.update({f"{g}_rank_in": r_in, f"{g}_rank_out": r_out, f"{g}_shift": r_out - r_in})
-    return out
-
-
-def personalization_metrics(drug_scores: np.ndarray, drug_names: np.ndarray, labels: np.ndarray,
-                            ref_pos: np.ndarray, groups: dict, top: int = 20) -> dict:
-    """
-    Personalisation metrics of a patients x drugs score matrix.
-    ---
-    Input:
-    - drug_scores (type:numpy.ndarray): Matrix (patients x drugs)
-    - drug_names (type:numpy.ndarray): Name of every drug
-    - labels (type:numpy.ndarray): Subtype of every patient
-    - ref_pos (type:numpy.ndarray): Positions of the reference drugs
-    - groups (type:dict): Group -> (drug names, targeted subtypes)
-    - top (type:int): Size of the top-N lists
-    ---
-    Output:
-    - metrics(type:dict): ref_median_rank, jaccard_topN, jaccard_topN_spec, group shifts
-    """
-    labels = np.asarray(labels)
-    ranks = rank_matrix(drug_scores)
-    sim = jaccard_from_binary(top_n_binary(drug_scores, top))
-    off = ~np.eye(len(sim), dtype=bool)
-    same = labels[:, None] == labels[None, :]
-    return {"ref_median_rank": float(np.median(ranks[:, ref_pos])) if len(ref_pos) else np.nan,
-            f"jaccard_top{top}": float(sim[off].mean()),
-            f"jaccard_top{top}_spec": float(sim[same & off].mean() - sim[~same].mean()),
-            **group_shift(ranks, drug_names, labels, groups)}
-
-
-def evaluate_personalization(model, X: np.ndarray, labels: np.ndarray, subtypes=None,
-                             groups: dict = DRUG_GROUPS_BRCA, target_pattern: str = "breast",
-                             top: int = 20, seed: int = 0) -> pd.DataFrame:
-    """
-    One row per condition with the personalisation metrics. In the controls only the signature
-    is replaced: the anchor stays the patient's one.
-    ---
-    Input:
-    - model (type:PatientToDrugModel): Fitted model
-    - X (type:numpy.ndarray): Expression matrix (patients x genes)
-    - labels (type:numpy.ndarray): Subtype of every patient
-    - subtypes (type:numpy.ndarray or None): Subtypes used by the anchor
-    - groups (type:dict): Group -> (drug names, targeted subtypes)
-    - target_pattern (type:str): Pattern of the target diseases
-    - top (type:int): Size of the top-N lists
-    - seed (type:int): Random seed of the controls
-    ---
-    Output:
-    - table(type:pandas.DataFrame): Metrics indexed by condition
-    """
-    conditions = null_conditions(model, X, seed, pool_from_keep=False)
-    tgt = target_diseases(model.kg.names(model.graph.disease_nodes), target_pattern)
-    rows, ref = [], None
-    for cond, seeds in conditions.items():
-        pred = model.predict(X, seeds=seeds, subtypes=subtypes)
-        if ref is None:
-            ref = reference_drugs(model.kg, model.graph.disease_nodes, tgt, pred["drug_nodes"])
-        names = model.kg.names(pred["drug_nodes"])
-        rows.append({"condition": cond,
-                     **personalization_metrics(pred["drug_scores"], names, labels, ref, groups, top)})
-    return pd.DataFrame(rows).set_index("condition").round(3)
-
-
-#############################
-#------------ 6. Cross-validation: PAM50 subtype of unseen patients --------------------#
-#############################
+#########################################################################################
+#------------ 5. Cross-validation: PAM50 subtype of unseen patients --------------------#
+#########################################################################################
 def disease_features(disease_scores: np.ndarray) -> np.ndarray:
     """
     Disease scores -> classifier features (log scale, except already centred z-scores).
@@ -567,307 +362,9 @@ def cross_validate(X: np.ndarray, labels: np.ndarray, model_factory, null_kinds=
     return pd.DataFrame(records)
 
 
-def _expr_classifier(C: float = 0.01):
-    """
-    Standardisation + balanced logistic regression.
-    ---
-    Input:
-    - C (type:float): Inverse regularisation strength
-    ---
-    Output:
-    - clf(type:sklearn.pipeline.Pipeline): Unfitted classifier
-    """
-    return make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000, C=C, class_weight="balanced"))
-
-
-def predict_subtypes_cv(X: np.ndarray, labels: np.ndarray, n_splits: int = 5, seed: int = 0) -> np.ndarray:
-    """
-    PAM50 subtype predicted from expression OUT OF FOLD (a realistic anchor when only omics are known).
-    ---
-    Input:
-    - X (type:numpy.ndarray): Expression matrix (patients x genes)
-    - labels (type:numpy.ndarray): True subtypes
-    - n_splits (type:int): Number of folds
-    - seed (type:int): Random seed
-    ---
-    Output:
-    - pred(type:numpy.ndarray): Predicted subtype of every patient
-    """
-    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
-    return cross_val_predict(_expr_classifier(), X, labels, cv=skf)
-
-
-def baseline_cv(X: np.ndarray, labels: np.ndarray, k: int = 100, n_splits: int = 5,
-                seed: int = 0) -> pd.DataFrame:
-    """
-    References on the same folds: raw expression (upper bound) and binary signature.
-    ---
-    Input:
-    - X (type:numpy.ndarray): Expression matrix (patients x genes)
-    - labels (type:numpy.ndarray): Subtype of every patient
-    - k (type:int): Signature size
-    - n_splits (type:int): Number of folds
-    - seed (type:int): Random seed
-    ---
-    Output:
-    - cv(type:pandas.DataFrame): Same format as cross_validate
-    """
-    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
-    records = []
-    for fold, (tr, te) in enumerate(skf.split(X, labels)):
-        ext = SignatureExtractor(k).fit(X[tr])
-        B = np.zeros(X.shape, dtype=np.float32)
-        np.put_along_axis(B, ext.transform(X), 1.0, axis=1)
-        for cond, F, C in (("raw_expression", X, 0.01), ("signature_binary", B, 0.05)):
-            clf = _expr_classifier(C).fit(F[tr], labels[tr])
-            pred = clf.predict(F[te])
-            records.append({"fold": fold, "condition": cond,
-                            "balanced_accuracy": balanced_accuracy_score(labels[te], pred),
-                            "f1_macro": f1_score(labels[te], pred, average="macro")})
-        print(f"  référence pli {fold + 1}/{n_splits} terminé")
-    return pd.DataFrame(records)
-
-
-def summarize_cv(cv: pd.DataFrame) -> pd.DataFrame:
-    """
-    Mean and std of the cross-validation metrics per condition.
-    ---
-    Input:
-    - cv (type:pandas.DataFrame): Output of cross_validate
-    ---
-    Output:
-    - summary(type:pandas.DataFrame): Mean / std per condition
-    """
-    return cv.groupby("condition")[["balanced_accuracy", "f1_macro"]].agg(["mean", "std"]).round(3)
-
-
-#############################
-#------------ 7. Anchored variant: h = unit(anchor) + lam * patient deviation --------------------#
-#############################
-def anchor_setup(args, X, labels, expected):
-    """
-    Settings of the anchored variant.
-    ---
-    Input:
-    - args (type:argparse.Namespace): Options: anchor, lam, anchor_node, n_splits
-    - X (type:numpy.ndarray): Expression matrix (patients x genes)
-    - labels (type:numpy.ndarray): Subtype of every patient
-    - expected (type:dict): Subtype -> expected drugs
-    ---
-    Output:
-    - kw(type:dict): Keyword arguments of the model
-    - subtypes(type:numpy.ndarray or None): Subtype used for every patient's anchor
-    - groups(type:dict or None): Drug groups for the personalisation metrics
-    """
-    if args.anchor == "none":
-        return {}, None, None
-    kw = {"anchor": "breast" if args.anchor == "breast" else "subtype", "lam": args.lam}
-    if args.anchor_node:
-        kw["anchor_node"] = args.anchor_node
-    groups = DRUG_GROUPS_BRCA
-    subtypes = None
-    if args.anchor == "subtype":
-        subtypes = labels
-    elif args.anchor == "subtype_pred":
-        subtypes = predict_subtypes_cv(X, labels, args.n_splits)
-        print(f"Sous-type prédit hors pli : accuracy équilibrée = {balanced_accuracy_score(labels, subtypes):.3f}")
-    return kw, subtypes, groups
-
-
-def anchor_grid(args, X, labels, kg, graph, col_nodes, expected, rel):
-    """
-    Vary the anchor, lam and pseudo-disease mode and compare real vs null controls.
-    The PageRank runs once per condition. The cohort centre uses all patients (exploration).
-    ---
-    Input:
-    - args (type:argparse.Namespace): Options: k, top_n, degree_correct, target, lams, emb_modes, top, ...
-    - X (type:numpy.ndarray): Expression matrix (patients x genes)
-    - labels (type:numpy.ndarray): Subtype of every patient
-    - kg (type:KnowledgeGraph): Knowledge graph
-    - graph (type:PPRGraph): Diffusion graph
-    - col_nodes (type:numpy.ndarray): Global node index of every gene column
-    - expected (type:dict): Subtype -> expected drugs
-    - rel (type:numpy.ndarray or None): 'indication' relation vector
-    ---
-    Output:
-    - res(type:pandas.DataFrame): One row per (emb_mode, anchor, lam, condition)
-    - group_names(type:list): Names of the drug groups
-    """
-    a = argparse.Namespace(**vars(args))
-    a.anchor, a.lam = "subtype_pred", 0.0
-    kw, pred_subtypes, groups = anchor_setup(a, X, labels, expected)
-    anchors = {"breast": None, "subtype": labels, "subtype_pred": pred_subtypes}
-
-    model = PatientToDrugModel(kg, graph, col_nodes, k=args.k, top_n=args.top_n,
-                               degree_correct=args.degree_correct, rel=rel).fit(X)
-    conditions = null_conditions(model, X, seed=0, pool_from_keep=False)
-    dis = {c: model.disease_scores(s) for c, s in conditions.items()}
-
-    drug_nodes = kg.nodes_of_type(DRUG)
-    drug_names = kg.names(drug_nodes)
-    tgt = target_diseases(kg.names(graph.disease_nodes), args.target)
-    ref = reference_drugs(kg, graph.disease_nodes, tgt, drug_nodes)
-    print(f"{len(ref)} médicaments de référence ('{args.target}')")
-
-    def metrics(pseudo):
-        """
-        Personalisation metrics of a set of pseudo-disease embeddings.
-        ---
-        Input:
-        - pseudo (type:numpy.ndarray): Matrix (patients x dim)
-        ---
-        Output:
-        - metrics(type:dict): Output of personalization_metrics
-        """
-        scores, _ = score_drugs(kg, pseudo, rel)
-        return personalization_metrics(scores, drug_names, labels, ref, groups, args.top)
-
-    rows = []
-    for emb_mode in args.emb_modes:
-        base = {c: pseudo_disease_embedding(kg, graph, conditions[c], dis[c], emb_mode, args.top_n)
-                for c in conditions}
-        center = base["real"].mean(axis=0)
-        scale = float(np.linalg.norm(base["real"] - center, axis=1).mean()) + 1e-12
-        for c in conditions:  # original pipeline, for comparison
-            rows.append({"emb_mode": emb_mode, "anchor": "none", "lam": np.nan, "condition": c,
-                         **metrics(base[c])})
-        for a_name, sts in anchors.items():
-            A = anchor_embeddings(kg, len(X), sts, kw.get("anchor_node", BREAST_NODE), kw.get("subtype_nodes"))
-            for lam in args.lams:
-                for c in conditions:
-                    rows.append({"emb_mode": emb_mode, "anchor": a_name, "lam": lam, "condition": c,
-                                 **metrics(anchored_pseudo(A, base[c], center, scale, lam))})
-                print(f"  {emb_mode:<8} {a_name:<12} lam={lam:g} terminé")
-    return pd.DataFrame(rows), list(groups)
-
-
-def anchor_summaries(res: pd.DataFrame, group_names: list):
-    """
-    Print the summary tables of anchor_grid.
-    ---
-    Input:
-    - res (type:pandas.DataFrame): Output of anchor_grid
-    - group_names (type:list): Names of the drug groups
-    ---
-    Output:
-    - None
-    """
-    pd.set_option("display.width", 220)
-    res = res.copy()
-    res["lam"] = res["lam"].fillna(-1)  # 'none' has no lam
-    real = res[res["condition"] == "real"]
-    null = res[res["condition"] != "real"].groupby(["emb_mode", "anchor", "lam"]).max(numeric_only=True)
-
-    def table(df, col):
-        """
-        Pivot one metric: (emb_mode, anchor) x lam.
-        ---
-        Input:
-        - df (type:pandas.DataFrame): Rows to pivot
-        - col (type:str): Metric to show
-        ---
-        Output:
-        - table(type:pandas.DataFrame): Pivoted table
-        """
-        return df.pivot_table(index=["emb_mode", "anchor"], columns="lam", values=col).round(1)
-
-    print("\nRang médian des médicaments de référence (réel ; plus bas = mieux ; colonne -1 = sans ancre)")
-    print(table(real, "ref_median_rank").to_string())
-    for g in group_names:
-        col = f"{g}_shift"
-        if col not in res:
-            continue
-        print(f"\n{col} : gain de rang chez les patientes visées (réel ; > 0 = bon sens)")
-        print(table(real, col).to_string())
-        gap = real.set_index(["emb_mode", "anchor", "lam"])[col] - null[col]
-        print(f"{col} réel moins le meilleur contrôle nul (> 0 = la patiente apporte plus que le hasard)")
-        print(table(gap.reset_index(), col).to_string())
-
-
-#############################
-#------------ 8. Hyperparameter grid --------------------#
-#############################
-EMB_MODES = ("genes", "diseases", "mix")
-
-
-def run_grid(kg, graph, X, col_nodes, target="breast", ks=(50, 100, 200), degree_modes=DEGREE_MODES,
-             top_ns=(3, 5, 10), emb_modes=EMB_MODES, rel=None, null_kinds=("random", "degree_matched"),
-             seed=0) -> pd.DataFrame:
-    """
-    Vary k, degree correction, top_n and pseudo-disease mode; real vs null controls for each.
-    The PageRank runs once per (k, correction, condition), the rest is replayed.
-    ---
-    Input:
-    - kg (type:KnowledgeGraph): Knowledge graph
-    - graph (type:PPRGraph): Diffusion graph
-    - X (type:numpy.ndarray): Expression matrix (patients x genes)
-    - col_nodes (type:numpy.ndarray): Global node index of every gene column
-    - target (type:str): Pattern of the target diseases
-    - ks (type:tuple): Signature sizes
-    - degree_modes (type:tuple): Degree corrections
-    - top_ns (type:tuple): Numbers of diseases for the pseudo-disease
-    - emb_modes (type:tuple): Pseudo-disease modes
-    - rel (type:numpy.ndarray or None): 'indication' relation vector
-    - null_kinds (type:tuple): Null controls
-    - seed (type:int): Random seed
-    ---
-    Output:
-    - res(type:pandas.DataFrame): One row per combination and condition
-    """
-    dis_names = kg.names(graph.disease_nodes)
-    tgt = target_diseases(dis_names, target)
-    print(f"{len(tgt)} maladies cibles ('{target}')")
-    ref = None
-    rows = []
-    for k in ks:
-        base = PatientToDrugModel(kg, graph, col_nodes, k=k).fit(X)  # signatures: only depend on k
-        real = base.seeds(X)
-        gdeg = graph.degree[graph.local_of[base.col_nodes]]
-        conditions = {"real": real}
-        for kind in null_kinds:
-            conditions[kind] = make_null_seeds(kind, real, base.col_nodes, gdeg, seed=seed)
-
-        for deg in degree_modes:
-            model = PatientToDrugModel(kg, graph, col_nodes, k=k, degree_correct=deg, rel=rel, seed=seed).fit(X)
-            for cond, seeds in conditions.items():
-                dis = model.disease_scores(seeds)
-                sub1 = hit_rate(dis, tgt)
-                for top_n, emb in product(top_ns, emb_modes):
-                    if emb == "genes" and (deg != degree_modes[0] or top_n != top_ns[0]):
-                        continue  # 'genes' uses neither the PageRank nor top_n: once per k
-                    pseudo = pseudo_disease_embedding(kg, graph, seeds, dis, emb, top_n)
-                    drugs, drug_nodes = score_drugs(kg, pseudo, rel)
-                    if ref is None:
-                        ref = reference_drugs(kg, graph.disease_nodes, tgt, drug_nodes)
-                        print(f"{len(ref)} médicaments de référence")
-                    rows.append({"k": k, "degree_correct": deg if emb != "genes" else "-",
-                                 "top_n": top_n if emb != "genes" else "-", "emb_mode": emb,
-                                 "condition": cond, **sub1, **drug_ranks(drugs, ref)})
-            print(f"  k={k:<4} degree_correct={deg:<10} fait")
-    return pd.DataFrame(rows)
-
-
-def grid_summaries(res: pd.DataFrame):
-    """
-    Two readable tables: sub-goal 1 (hit@10) and sub-goal 2 (median rank).
-    ---
-    Input:
-    - res (type:pandas.DataFrame): Output of run_grid
-    ---
-    Output:
-    - sub1(type:pandas.DataFrame): hit@10 per (k, degree_correct) and condition
-    - sub2(type:pandas.DataFrame): Median rank per setting and condition
-    """
-    sub1 = (res[res.emb_mode != "genes"].drop_duplicates(["k", "degree_correct", "condition"])
-            .pivot_table(index=["k", "degree_correct"], columns="condition", values="hit@10"))
-    sub2 = res.pivot_table(index=["emb_mode", "k", "degree_correct", "top_n"], columns="condition",
-                           values="median_rank", aggfunc="first")
-    return sub1.round(3), sub2.round(1)
-
-
-#############################
-#------------ 9. Signature size --------------------#
-#############################
+#####################################################
+#------------ 6. Signature size --------------------#
+#####################################################
 # For every k, the PAM50 subtype is predicted (stratified CV) from:
 #     signature_binary    1 if the gene is in the patient's top-k (what the graph sees)
 #     signature_weighted  z-score of the gene if in the top-k, 0 otherwise (keeps strength and sign)
@@ -971,9 +468,9 @@ def signature_size_cv(X, labels, ks, n_splits=5, seed=0, graph_ks=(), kg=None, g
     return pd.DataFrame(rows)
 
 
-#############################
-#------------ 10. Does the signature talk about breast cancer? --------------------#
-#############################
+###################################################################################
+#------------ 7. Does the signature talk about breast cancer? --------------------#
+###################################################################################
 # If a large share of a patient's k genes are breast cancer genes, the method
 # should find breast cancer. We measure the share of every signature in two lists:
 #     literature  known breast cancer genes (PAM50 + driver genes)
@@ -1054,163 +551,9 @@ def best_target_rank(disease_scores: np.ndarray, target_pos: np.ndarray) -> np.n
     return rank_matrix(disease_scores)[:, target_pos].min(axis=1)
 
 
-def top_genes(X, col_nodes, kg, seeds_idx, sets, n=30) -> pd.DataFrame:
-    """
-    Genes that come back most often in the signatures, with their mean z-score.
-    ---
-    Input:
-    - X (type:numpy.ndarray): Expression matrix (patients x genes)
-    - col_nodes (type:numpy.ndarray): Global node index of every gene column
-    - kg (type:KnowledgeGraph): Knowledge graph
-    - seeds_idx (type:numpy.ndarray): Signature column indices (patients x k)
-    - sets (type:dict): Reference gene lists
-    - n (type:int): Number of genes to return
-    ---
-    Output:
-    - tops(type:pandas.DataFrame): gene, pct_patients, mean_abs_z, pct_up, in_<list>
-    """
-    Z, _, _ = zscore(X)
-    counts = np.bincount(seeds_idx.ravel(), minlength=X.shape[1])
-    order = np.argsort(-counts)[:n]
-    in_sig = np.zeros(X.shape, dtype=bool)
-    np.put_along_axis(in_sig, seeds_idx, True, axis=1)
-    rows = []
-    for j in order:
-        z = Z[in_sig[:, j], j]  # z-scores of the gene in the patients where it is in the signature
-        rows.append({"gene": kg.names([col_nodes[j]])[0],
-                     "pct_patients": round(100 * counts[j] / len(X), 1),
-                     "mean_abs_z": round(float(np.abs(z).mean()), 2),
-                     "pct_up": round(100 * float((z > 0).mean()), 1),  # % of times it is OVER-expressed
-                     **{f"in_{name}": bool(mask[j]) for name, mask in sets.items()}})
-    return pd.DataFrame(rows)
-
-
-def signature_validation(X, kg, graph, col_nodes, k=100, min_expr=0.0, target="breast",
-                         literature=LITERATURE_GENES) -> dict:
-    """
-    Does the signature contain breast cancer genes? Real vs null controls, link with the rank of
-    the target disease, and most frequent genes.
-    ---
-    Input:
-    - X (type:numpy.ndarray): Expression matrix (patients x genes)
-    - kg (type:KnowledgeGraph): Knowledge graph
-    - graph (type:PPRGraph): Diffusion graph
-    - col_nodes (type:numpy.ndarray): Global node index of every gene column
-    - k (type:int): Signature size
-    - min_expr (type:float): Expression quantile filter
-    - target (type:str): Pattern of the target diseases
-    - literature (type:list or None): Known breast cancer genes
-    ---
-    Output:
-    - results(type:dict): frac, summary, rank_df, rho, tops, n_diseases
-    """
-    model = PatientToDrugModel(kg, graph, col_nodes, k=k, min_expr=min_expr).fit(X)
-    keep = model.extractor.keep_
-    print(f"Gènes autorisés dans la signature : {keep.sum()} / {len(keep)} (min_expr = {min_expr})")
-    seeds_idx = model.extractor.transform(X)
-    real = [col_nodes[row] for row in seeds_idx]
-    # Controls drawn among the SAME allowed genes, otherwise the comparison would be biased
-    pool, gdeg = col_nodes[keep], graph.degree[graph.local_of[col_nodes[keep]]]
-    conditions = {"real": real,
-                  "random": make_null_seeds("random", real, pool, gdeg),
-                  "degree_matched": make_null_seeds("degree_matched", real, pool, gdeg)}
-
-    print("Listes de référence :")
-    sets = reference_sets(kg, col_nodes, target, literature)
-    frac = pd.concat([pd.DataFrame({"condition": c, **{s: fractions(seeds, col_nodes, m) for s, m in sets.items()}})
-                      for c, seeds in conditions.items()], ignore_index=True)
-    summary = (100 * frac.groupby("condition")[list(sets)].mean()).round(2).loc[["real", "random",
-                                                                                 "degree_matched"]]
-
-    tgt = target_diseases(kg.names(graph.disease_nodes), target)
-    rank_df = frac[frac.condition == "real"].reset_index(drop=True)
-    rank_df["best_rank"] = best_target_rank(model.disease_scores(real), tgt)
-    rho = {s: spearmanr(rank_df[s], rank_df["best_rank"])[0] for s in sets}
-    tops = top_genes(X, col_nodes, kg, seeds_idx, sets)
-    return {"frac": frac, "summary": summary, "rank_df": rank_df, "rho": rho, "tops": tops,
-            "n_diseases": len(graph.disease_nodes)}
-
-
-#############################
-#------------ 11. Decoder diagnostic --------------------#
-#############################
-# Can the TxGNN decoder rank the breast cancer drugs when it receives a REAL disease
-# node? If so, a bad ranking in the pipeline comes from the pseudo-disease.
-DECODER_NODES = {
-    "nœud 'hereditary breast ovarian cancer syndrome'": "hereditary breast ovarian cancer syndrome",
-    "nœud 'breast cancer'": "breast cancer",
-    "nœud 'HER2 positive breast carcinoma'": "HER2 positive breast carcinoma",
-}
-
-
-def decoder_diagnostic(kg, graph, rel, target="breast", n_random=200, nodes=DECODER_NODES) -> pd.DataFrame:
-    """
-    Rank of the breast cancer drugs when the TxGNN decoder receives REAL disease nodes. If it works,
-    a bad ranking in the pipeline comes from the pseudo-disease, not from the decoder.
-    ---
-    Input:
-    - kg (type:KnowledgeGraph): Knowledge graph
-    - graph (type:PPRGraph): Diffusion graph
-    - rel (type:numpy.ndarray or None): 'indication' relation vector
-    - target (type:str): Pattern of the target diseases
-    - n_random (type:int): Number of random diseases
-    - nodes (type:dict): Label -> disease name to test
-    ---
-    Output:
-    - res(type:pandas.DataFrame): input, median_rank, degree, most_connected_breast, n_drugs
-    """
-    drug_nodes = kg.nodes_of_type(DRUG)
-    tgt = target_diseases(kg.names(graph.disease_nodes), target)
-    ref = reference_drugs(kg, graph.disease_nodes, tgt, drug_nodes)
-    print(f"{len(ref)} médicaments de référence")
-
-    def med_rank(H):
-        """
-        Median rank of the reference drugs for each given embedding.
-        ---
-        Input:
-        - H (type:numpy.ndarray): Embedding(s) given to the decoder
-        ---
-        Output:
-        - rank(type:numpy.ndarray): Median rank per embedding
-        """
-        S, _ = score_drugs(kg, np.atleast_2d(H), rel)
-        return np.median(rank_matrix(S)[:, ref], axis=1)
-
-    def degree(node):  # number of genes linked to the node in the PageRank graph
-        """
-        Number of genes linked to a node in the diffusion graph.
-        ---
-        Input:
-        - node (type:int): Global node index
-        ---
-        Output:
-        - deg(type:int): Degree (0 if absent from the graph)
-        """
-        loc = graph.local_of[node]
-        return int(graph.degree[loc]) if loc >= 0 else 0
-
-    dis = kg.nodes_of_type(DISEASE)
-    breast = dis[np.char.find(np.char.lower(kg.names(dis).astype(str)), target.lower()) >= 0]
-    most = max(breast, key=degree)
-    rows = []
-    for lab, n in nodes.items():
-        node = find_disease(kg, n)
-        rows.append({"input": lab, "median_rank": float(med_rank(kg.embed([node]))[0]),
-                     "degree": degree(node), "most_connected_breast": bool(node == most)})
-    rows.append({"input": f"moyenne des {len(breast)} nœuds '{target}'",
-                 "median_rank": float(med_rank(kg.embed(breast).mean(axis=0))[0])})
-    rnd = np.random.default_rng(0).choice(dis, n_random, replace=False)
-    rows.append({"input": f"maladie au hasard (médiane sur {n_random})",
-                 "median_rank": float(np.median(med_rank(kg.embed(rnd))))})
-    res = pd.DataFrame(rows)
-    res["n_drugs"] = len(drug_nodes)
-    return res
-
-
-#############################
-#------------ 12. Before / after comparison, one improvement at a time --------------------#
-#############################
+###########################################################################################
+#------------ 8. Before / after comparison, one improvement at a time --------------------#
+###########################################################################################
 # Every step ADDS one improvement to the previous one. Steps 1-2 are skipped without normal tissue.
 STEPS = [
     ("original", {}),
@@ -1249,17 +592,15 @@ def cumulative_configs(has_normals: bool, has_ref: bool):
     return out
 
 
-def compare_step(model, X, labels, tgt, groups, drug_pool, top_n, top=20, seed=0):
+def compare_step(model, X, labels, tgt, top_n, top=20, seed=0):
     """
-    Metrics of one step: sub-goals 1 and 2 and personalisation, one PageRank per condition.
+    Metrics of one step: sub-goals 1 and 2 and subtype specificity, one PageRank per condition.
     ---
     Input:
     - model (type:PatientToDrugModel): Fitted model
     - X (type:numpy.ndarray): Expression matrix (patients x genes)
     - labels (type:numpy.ndarray): Subtype of every patient
     - tgt (type:numpy.ndarray): Positions of the target diseases
-    - groups (type:dict): Drug groups
-    - drug_pool (type:str): 'all' or 'indicated'
     - top_n (type:int): Size of the top-n disease lists
     - top (type:int): Size of the top-N drug lists
     - seed (type:int): Random seed of the controls
@@ -1270,26 +611,25 @@ def compare_step(model, X, labels, tgt, groups, drug_pool, top_n, top=20, seed=0
     - n_drugs(type:int): Number of drugs
     """
     conditions = null_conditions(model, X, seed)
-    rows, ref, dpool = [], None, None
+    rows, ref = [], None
     for cond, seeds in conditions.items():
         pred = model.predict(X, seeds=seeds)
         if ref is None:
             ref = reference_drugs(model.kg, model.graph.disease_nodes, tgt, pred["drug_nodes"])
-            dpool = indicated_drugs(model.kg, pred["drug_nodes"]) if drug_pool == "indicated" else None
-            names = model.kg.names(pred["drug_nodes"])
-        _, spec = subtype_similarity(pred["disease_scores"], labels, top_n)
+        spec = _specificity_from_sim(jaccard_from_binary(top_n_binary(pred["disease_scores"], top_n)), labels)
+        drug_spec = _specificity_from_sim(jaccard_from_binary(top_n_binary(pred["drug_scores"], top)), labels)
         freq = disease_frequency(pred["disease_scores"], np.arange(len(model.graph.disease_local)),
                                  model.graph.degree[model.graph.disease_local], top_n)
         rows.append({"condition": cond, **hit_rate(pred["disease_scores"], tgt),
-                     **drug_ranks(pred["drug_scores"], ref, pool=dpool),
+                     **drug_ranks(pred["drug_scores"], ref),
                      "disease_subtype_spec": spec, "degree_bias_rho": degree_bias(freq),
-                     **personalization_metrics(pred["drug_scores"], names, labels, ref, groups, top)})
-    return pd.DataFrame(rows), len(ref), len(names)
+                     f"jaccard_top{top}_spec": drug_spec})
+    return pd.DataFrame(rows), len(ref), len(pred["drug_nodes"])
 
 
-#############################
-#------------ 13. Patient specificity: main question --------------------#
-#############################
+#########################################################################
+#------------ 9. Patient specificity: main question --------------------#
+#########################################################################
 # For every target (e.g. Her2 -> disease 'HER2 positive breast ...', anti-HER2), every patient
 # gets the rank of the target; the AUROC tells whether this rank separates the targeted patients
 # from the others (0.5 = not specific). Controls: random genes, same degree, shuffled subtypes (p-value).
@@ -1477,9 +817,9 @@ def specificity_verdicts(res: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(out)
 
 
-#############################
-#------------ 14. Healthy tissue as reference (Data/normal_<omics>.pkl) --------------------#
-#############################
+#############################################################################################
+#------------ 10. Healthy tissue as reference (Data/normal_<omics>.pkl) --------------------#
+#############################################################################################
 # Original version: z-scores relative to the cohort. Every patient has breast cancer, so what
 # ALL tumours share (what makes them breast cancers) disappears from the signature; only what
 # distinguishes a patient from the other patients is left.
@@ -1579,9 +919,9 @@ def marker_table(X, labels, gene_names, extractors: dict, markers=MARKER_GENES) 
     return pd.DataFrame(rows)
 
 
-#############################
-#------------ 15. Diagnostic of the signature selection (normal tissue reference) --------------------#
-#############################
+#######################################################################################################
+#------------ 11. Diagnostic of the signature selection (normal tissue reference) --------------------#
+#######################################################################################################
 # With the normal tissue as reference the z-scores carry the right biology (ERBB2 up in Her2,
 # ESR1 lost in Basal, proliferation up...), but these genes almost never reach the top-k:
 # other genes have even more extreme z-scores. Here: which genes dominate, and which selection
@@ -1693,9 +1033,9 @@ def target_disease_report(kg, graph) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-#############################
-#------------ 16. Where is the patient's information lost? (bottleneck) --------------------#
-#############################
+#############################################################################################
+#------------ 12. Where is the patient's information lost? (bottleneck) --------------------#
+#############################################################################################
 # At every stage of the pipeline (expression -> signature -> disease scores -> pseudo-disease ->
 # drug scores) two questions, for the real signatures and for the null controls:
 #   (a) is the PAM50 subtype still predictable from this stage? (cross-validated balanced accuracy,
@@ -1704,6 +1044,13 @@ def target_disease_report(kg, graph) -> pd.DataFrame:
 #       1 = every patient gets the same vector)
 # The stage where the real curve joins the control curves is where the information disappears.
 # Plus the decoder alone: rank of the breast drugs when it receives REAL disease nodes.
+# Can the TxGNN decoder rank the breast cancer drugs when it receives a REAL disease
+# node? If so, a bad ranking in the pipeline comes from the pseudo-disease.
+DECODER_NODES = {
+    "nœud 'hereditary breast ovarian cancer syndrome'": "hereditary breast ovarian cancer syndrome",
+    "nœud 'breast cancer'": "breast cancer",
+    "nœud 'HER2 positive breast carcinoma'": "HER2 positive breast carcinoma",
+}
 STAGES = [("expression", "1. expression"), ("signature", "2. signature"),
           ("diseases", "3. maladies\n(PageRank)"), ("pseudo", "4. pseudo-\nmaladie"),
           ("drugs", "5. médica-\nments")]

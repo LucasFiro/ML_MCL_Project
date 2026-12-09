@@ -296,11 +296,8 @@ def load_inputs(args, out: Path, with_ref: bool = False):
     - patients(type:pandas.Index): Patient identifiers
     - kg(type:KnowledgeGraph): Knowledge graph
     - col_nodes(type:numpy.ndarray): Global node index of every gene column
-    - expected(type:dict): Subtype -> expected drugs
     - ref(type:dict): Only if with_ref: {'X_ref': normal tissue or None, 'X_excluded': removed samples}
     """
-    from analysis import EXPECTED_DRUGS_BRCA  # local import: analysis already imports this module
-
     zref = getattr(args, "zref", "cohort")
     tumor_only = getattr(args, "tumor_only", False) or zref == "normal"
     X_norm = None  # normal tissue read from separate files (Data/normal_<omics>.pkl)
@@ -314,7 +311,6 @@ def load_inputs(args, out: Path, with_ref: bool = False):
     normals = load_normals(data, args.omics) if zref == "normal" else None
     X_df, meta, X_norm = build_gene_matrix(omics, mapping, normals,
                                            align_normals=getattr(args, "align_normals", True))
-    expected = EXPECTED_DRUGS_BRCA
 
     X_df, col_nodes = align_to_kg(X_df, kg)
     if X_norm is not None:
@@ -344,7 +340,7 @@ def load_inputs(args, out: Path, with_ref: bool = False):
     counts = {k: int(v) for k, v in pd.Series(labels).value_counts().items()}
     print(f"{len(labels)} patientes | {X.shape[1]} gènes | sous-types : {counts}")
 
-    res = (X, labels, X_df.index[keep], kg, col_nodes, expected)
+    res = (X, labels, X_df.index[keep], kg, col_nodes)
     if not with_ref:
         return res
     return res + ({"X_ref": X_ref, "X_excluded": X_df.to_numpy(dtype=np.float32)[excluded]},)
