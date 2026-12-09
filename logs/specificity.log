@@ -1,0 +1,35 @@
+##################################################
+Demanded action : specificity
+##################################################
+✔ transcriptomics  expr=(1047, 29995)
+Gene matrix: 1047 patients x 25000 genes
+Genes found in the KG: 20556 / 25000
+Sample types: {'tumor': 1047}
+1047 patients | 20556 genes | subtypes: {'LumA': 548, 'LumB': 204, 'Basal': 174, 'Her2': 81, 'Normal': 40}
+5000 'indication' pairs vs 5000 random pairs
+row    auroc
+ 21 0.990408
+ 15 0.988850
+ 34 0.891651
+  7 0.887145
+-> ligne 21 de w_rels utilisée (AUROC 0.990)
+Cibles :
+  maladies cibles 'Her2' : 0 -> []
+  maladies cibles 'Basal' : 1 -> ['triple-negative breast carcinoma']
+  maladies cibles 'Luminal (A+B)' : 0 -> []
+  médicaments 'Her2 → anti-HER2' : 5 trouvés sur 5
+  médicaments 'Luminal → hormono' : 5 trouvés sur 5
+
+=== original
+
+=== improved
+
+VERDICT : la prédiction est-elle propre à la patiente ?
+  config     objective            target AUROC réel [IC 95 %] AUROC hasard / même degré p permutation spécifique ?
+original    1. maladie             Basal     0.51 [0.46-0.56]               0.50 / 0.54         0.412          non
+original 2. médicament  Her2 → anti-HER2     0.50 [0.45-0.56]               0.54 / 0.50         0.476          non
+original 2. médicament Luminal → hormono     0.55 [0.51-0.59]               0.50 / 0.51         0.007          OUI
+improved    1. maladie             Basal     0.50 [0.50-0.50]               0.50 / 0.50         1.000          non
+improved 2. médicament  Her2 → anti-HER2     0.52 [0.46-0.58]               0.51 / 0.51         0.318          non
+improved 2. médicament Luminal → hormono     0.55 [0.51-0.59]               0.49 / 0.50         0.006          OUI
+Figure : C:\Users\lucas\ML_MCL_Project\figures\specificity\patient_specificity.png

@@ -1,0 +1,71 @@
+##################################################
+Demanded action : anchor
+##################################################
+✔ transcriptomics  expr=(1047, 29995)
+✔ normal_transcriptomics  expr=(113, 29995)
+  transcriptomics: global tumour - normal offset = +0.022 (removed from the normal tissue)
+Gene matrix: 1047 patients x 25000 genes
+Normal tissue: 113 samples x 25000 genes
+Genes found in the KG: 20556 / 25000
+Sample types: {'tumor': 1047}
+Z-score reference: 113 normal tissue samples (normal_*.pkl files)
+1047 patients | 20556 genes | subtypes: {'LumA': 548, 'LumB': 204, 'Basal': 174, 'Her2': 81, 'Normal': 40}
+5000 'indication' pairs vs 5000 random pairs
+row    auroc
+ 21 0.990408
+ 15 0.988850
+ 34 0.891651
+  7 0.887145
+-> ligne 21 de w_rels utilisée (AUROC 0.990)
+23 médicaments de référence ('breast')
+  médicaments 'Her2 → anti-HER2' : 5 trouvés sur 5
+  médicaments 'Luminal → hormono' : 5 trouvés sur 5
+Sous-type prédit hors pli : balanced accuracy = 0.755
+
+Comparaison des variantes :
+  ancre 'breast cancer' : 5 valeurs de lam faites
+  ancre 'sous-type prédit' : 5 valeurs de lam faites
+
+Rang médian des médicaments du sein et ressemblance des listes, réel vs contrôles :
+                      median_rank                        list_similarity                      
+condition                    real  random degree_matched            real random degree_matched
+anchor           lam                                                                          
+sans ancre       -         2962.0  3082.0         3089.0           0.318  0.327          0.320
+breast cancer    0         1021.0  1021.0         1021.0           1.000  1.000          1.000
+                 0.25      1106.0  1130.0         1150.0           0.368  0.375          0.384
+                 0.5       1181.0  1256.0         1281.0           0.130  0.133          0.134
+                 1         1534.0  1648.0         1680.0           0.033  0.039          0.038
+                 2         2258.0  2397.0         2420.0           0.015  0.017          0.015
+sous-type prédit 0         1064.0  1064.0         1064.0           0.857  0.857          0.857
+                 0.25      1182.0  1215.0         1230.0           0.314  0.322          0.331
+                 0.5       1296.0  1366.0         1384.0           0.113  0.116          0.117
+                 1         1703.0  1812.0         1827.0           0.030  0.036          0.034
+                 2         2444.0  2549.0         2566.0           0.015  0.016          0.015
+
+VERDICT de spécificité (médicaments) :
+                 config     objective            target AUROC réel [IC 95 %] AUROC hasard / même degré p permutation spécifique ?
+             sans ancre 2. médicament  Her2 → anti-HER2     0.55 [0.49-0.61]               0.51 / 0.46         0.053          non
+             sans ancre 2. médicament Luminal → hormono     0.52 [0.48-0.56]               0.50 / 0.49         0.179          non
+      breast cancer λ=0 2. médicament  Her2 → anti-HER2     0.50 [0.50-0.50]               0.50 / 0.50         1.000          non
+      breast cancer λ=0 2. médicament Luminal → hormono     0.50 [0.50-0.50]               0.50 / 0.50         1.000          non
+   breast cancer λ=0.25 2. médicament  Her2 → anti-HER2     0.56 [0.50-0.61]               0.50 / 0.46         0.037          OUI
+   breast cancer λ=0.25 2. médicament Luminal → hormono     0.59 [0.56-0.63]               0.53 / 0.49         0.001          OUI
+    breast cancer λ=0.5 2. médicament  Her2 → anti-HER2     0.56 [0.51-0.62]               0.51 / 0.46         0.030          non
+    breast cancer λ=0.5 2. médicament Luminal → hormono     0.59 [0.56-0.63]               0.52 / 0.49         0.001          OUI
+      breast cancer λ=1 2. médicament  Her2 → anti-HER2     0.57 [0.51-0.62]               0.51 / 0.46         0.024          non
+      breast cancer λ=1 2. médicament Luminal → hormono     0.60 [0.56-0.63]               0.51 / 0.49         0.001          OUI
+      breast cancer λ=2 2. médicament  Her2 → anti-HER2     0.56 [0.50-0.62]               0.52 / 0.45         0.023          non
+      breast cancer λ=2 2. médicament Luminal → hormono     0.60 [0.56-0.64]               0.50 / 0.49         0.001          OUI
+   sous-type prédit λ=0 2. médicament  Her2 → anti-HER2     0.88 [0.83-0.92]               0.88 / 0.88         0.001          non
+   sous-type prédit λ=0 2. médicament Luminal → hormono     0.61 [0.59-0.64]               0.61 / 0.61         0.001          non
+sous-type prédit λ=0.25 2. médicament  Her2 → anti-HER2     0.90 [0.85-0.94]               0.88 / 0.87         0.001          non
+sous-type prédit λ=0.25 2. médicament Luminal → hormono     0.62 [0.59-0.66]               0.59 / 0.55         0.001          non
+ sous-type prédit λ=0.5 2. médicament  Her2 → anti-HER2     0.89 [0.85-0.93]               0.87 / 0.86         0.001          non
+ sous-type prédit λ=0.5 2. médicament Luminal → hormono     0.61 [0.57-0.64]               0.56 / 0.51         0.001          OUI
+   sous-type prédit λ=1 2. médicament  Her2 → anti-HER2     0.83 [0.78-0.88]               0.83 / 0.78         0.001          non
+   sous-type prédit λ=1 2. médicament Luminal → hormono     0.60 [0.57-0.64]               0.52 / 0.50         0.001          OUI
+   sous-type prédit λ=2 2. médicament  Her2 → anti-HER2     0.75 [0.70-0.81]               0.74 / 0.67         0.001          non
+   sous-type prédit λ=2 2. médicament Luminal → hormono     0.60 [0.57-0.64]               0.51 / 0.49         0.001          OUI
+
+Figure :
+  ..\figures\anchor\anchor.png

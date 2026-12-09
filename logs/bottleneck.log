@@ -1,0 +1,67 @@
+##################################################
+Demanded action : bottleneck
+##################################################
+✔ transcriptomics  expr=(1047, 29995)
+✔ normal_transcriptomics  expr=(113, 29995)
+  transcriptomics: global tumour - normal offset = +0.022 (removed from the normal tissue)
+Gene matrix: 1047 patients x 25000 genes
+Normal tissue: 113 samples x 25000 genes
+Genes found in the KG: 20556 / 25000
+Sample types: {'tumor': 1047}
+Z-score reference: 113 normal tissue samples (normal_*.pkl files)
+1047 patients | 20556 genes | subtypes: {'LumA': 548, 'LumB': 204, 'Basal': 174, 'Her2': 81, 'Normal': 40}
+5000 'indication' pairs vs 5000 random pairs
+row    auroc
+ 21 0.990408
+ 15 0.988850
+ 34 0.891651
+  7 0.887145
+-> ligne 21 de w_rels utilisée (AUROC 0.990)
+23 médicaments de référence ('breast')
+
+=== original (réf. cohorte)
+  real            fait
+  random          fait
+  degree_matched  fait
+
+=== réf. tissu sain
+  real            fait
+  random          fait
+  degree_matched  fait
+
+Sous-type PAM50 retrouvé (balanced accuracy CV ; hasard = 0.20) :
+stage                                   expression  signature  diseases  pseudo  drugs
+config                  condition                                                     
+original (réf. cohorte) degree_matched         NaN      0.202     0.232   0.229  0.239
+                        random                 NaN      0.191     0.170   0.209  0.215
+                        real                 0.754      0.631     0.502   0.437  0.369
+réf. tissu sain         degree_matched         NaN      0.202     0.215   0.223  0.208
+                        random                 NaN      0.191     0.196   0.187  0.174
+                        real                 0.754      0.674     0.582   0.540  0.502
+
+Ressemblance entre patientes (Spearman moyen ; 1 = tout le monde a la même sortie) :
+stage                                   expression  signature  diseases  pseudo  drugs
+config                  condition                                                     
+original (réf. cohorte) degree_matched         NaN      0.000     0.220   0.892  0.773
+                        random                 NaN      0.000     0.228   0.904  0.788
+                        real                 0.908      0.005     0.206   0.886  0.771
+réf. tissu sain         degree_matched         NaN      0.000     0.899   0.902  0.850
+                        random                 NaN      0.000     0.900   0.906  0.860
+                        real                 0.908      0.064     0.906   0.888  0.844
+
+Décodeur seul (rang médian des médicaments de référence) :
+                                                  input  median_rank
+       nœud 'hereditary breast ovarian cancer syndrome'         19.0
+                                   nœud 'breast cancer'       2485.0
+                  nœud 'HER2 positive breast carcinoma'       6128.0
+                       moyenne des 158 nœuds « breast »       1972.0
+                     maladie au hasard (médiane de 200)       6930.0
+          pseudo-maladie original (réf. cohorte) / real       6767.0
+        pseudo-maladie original (réf. cohorte) / random       6784.0
+pseudo-maladie original (réf. cohorte) / degree_matched       6910.0
+                  pseudo-maladie réf. tissu sain / real       5662.0
+                pseudo-maladie réf. tissu sain / random       6026.0
+        pseudo-maladie réf. tissu sain / degree_matched       6095.0
+
+Figure :
+  ..\figures\bottleneck\bottleneck.png
