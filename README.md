@@ -25,10 +25,13 @@ breast-cancer nodes are hubs of the graph and can come out for any input.
 
 ```
 expression (patients × genes)
-  │  1. signature : top-k genes by |z-score| per patient            (SignatureExtractor)
+  │  1. signature : top-k genes by z-score per patient                 (SignatureExtractor)
+  │     reference = cohort (original) or healthy tissue; |z| or up-regulated genes only;
+  │     optional floor on the reference std (std_floor_q)
   ▼
 seed genes ──2. Personalized PageRank on gene–gene + gene–disease edges──► disease scores
   │            degree correction: none / stationary / null_z           (personalized_pagerank)
+  │            optional: ignore diseases linked to < n genes (min_disease_genes)
   ▼
   3. pseudo-disease embedding (512-d)                                  (pseudo_disease_embedding)
      genes    = mean of seed-gene embeddings            -> method 2 (no PageRank)
@@ -39,17 +42,22 @@ seed genes ──2. Personalized PageRank on gene–gene + gene–disease edges�
      h = unit(h_anchor) + λ · (pseudo − cohort mean) / mean deviation norm
   ▼
   4. drug score = DistMult  Σ h_drug · w_indication · h_pseudo           (score_drugs)
+     optional: drug scores standardised against null signatures (drug_correct = null_z)
 ```
 
-The `w_indication` vector is not labelled in the checkpoint: `relations.py` finds it as the row
-of `w_rels` that best separates known indication pairs from random pairs (AUROC).
+The `w_indication` vector is not labelled in the checkpoint: `find_relation_row` (`model.py`)
+finds it as the row of `w_rels` that best separates known indication pairs from random pairs (AUROC).
 
 Drug–disease edges are **not** used in the PageRank, otherwise the evaluation would leak.
+
+`PatientToDrugModel` is the original pipeline. `ImprovedPatientToDrugModel` adds the optional
+settings above (healthy-tissue reference, std floor, signature mode, `min_disease_genes`,
+`drug_correct`); with its default values it behaves exactly like the original.
 
 ### Anchored variant (step 3b)
 
 Averaging embeddings (step 3) loses the disease information: fed to the decoder, the default
-`mix` pseudo-disease ranks breast-cancer drugs like a random disease does (`decoder_diagnostic.py`).
+`mix` pseudo-disease ranks breast-cancer drugs like a random disease does (`main.py bottleneck`).
 Since the diagnosis is known in practice, the anchored variant starts from a **real disease node**
 and moves it by the patient-specific deviation:
 
@@ -65,7 +73,7 @@ breast-cancer drugs rank well by construction, so the variant is evaluated on
 in LumA/LumB patients vs others, always against the null controls (where only the signature is
 replaced, the anchor stays the patient's).
 
-The default `--anchor none` keeps the original pipeline unchanged.
+The anchor is only used by `main.py anchor`; every other action keeps the pipeline without anchor.
 
 ---
 
@@ -82,7 +90,8 @@ Data (not versioned, several GB) go in `Data/`:
 ```
 Data/
 ├── TCGA_BRCA/   transcriptomics.pkl, proteomics.pkl, methylation.pkl
-└── TxGNN/       node.csv, edges.csv, kg_directed.csv, node_emb.pkl, model.pt, ...
+├── TxGNN/       node.csv, edges.csv, kg_directed.csv, node_emb.pkl, model.pt, ...
+└── normal_transcriptomics.pkl, ...   healthy breast tissue (113 samples), same format as TCGA_BRCA
 ```
 
 The first run on real data maps Ensembl IDs to gene symbols with `mygene` (needs internet);
@@ -92,96 +101,95 @@ the mapping is cached in `results/ensembl2symbol.csv`.
 
 ## Usage
 
-All scripts are run from `Pipeline/`.
+All scripts are run from `Pipeline/`. `main.py` takes one action; the settings of every action
+are defined in `ACTION_SETTINGS` at the end of `main.py`.
 
 ```bash
 cd Pipeline
-python main.py --synthetic                          # quick check of the whole chain on fake data (~5 s)
-python main.py --data-dir ../Data --out ../results  # real data, transcriptomics, default settings
-python experiments.py --data-dir ../Data            # grid of settings, real vs null controls
-
-# anchored variant
-python main.py --data-dir ../Data --anchor subtype_pred --lam 1 --cv-baseline
-python anchor_experiments.py --data-dir ../Data --out ../results   # grid: anchor × λ × emb_mode
-
-# diagnostics and summary figures
-python decoder_diagnostic.py --data-dir ../Data --out ../results
-python summary_plots.py --results ../results --out ../figures
+python main.py run              # full pipeline on one configuration (+ PAM50 CV, degree bias)
+python main.py specificity      # main question: is the prediction specific to the patient?
+python main.py normal-ref       # healthy tissue vs cohort as z-score reference
+python main.py signature-diag   # which signature settings bring the marker genes back
+python main.py bottleneck       # at which stage the patient's information is lost
+python main.py anchor           # anchored variant vs no anchor
+python main.py compare          # before / after, one improvement at a time
+python main.py signature-size   # signature size (k = 10 ... 5000) vs raw expression
+python main.py decoder          # TxGNN decoder on real disease nodes
 ```
 
-Main options of `main.py`:
+Windows (cmd), every action in a row with one log per action (UTF-8 output is needed when the
+output is redirected to a file):
 
-| Option | Values | Meaning |
+```bat
+set PYTHONUTF8=1
+for %a in (run specificity compare normal-ref signature-diag bottleneck anchor decoder signature-size) do @(echo === %a === & (python main.py %a > ..\logs\%a.log 2>&1 && echo [ok] %a || echo [FAIL] %a))
+```
+
+Main actions of `main.py`:
+
+| Action | Main settings (`ACTION_SETTINGS`) | Question |
 |---|---|---|
-| `--omics` | `transcriptomics` `proteomics` | omics used (several allowed) |
-| `--k` | int (100) | signature size |
-| `--top-n` | int (10) | diseases kept for the pseudo-disease |
-| `--degree-correct` | `none` `stationary` `null_z` | correction of the hub bias |
-| `--emb-mode` | `genes` `diseases` `mix` | method 2 / method 1 / both |
-| `--rel` | `auto` `none` | indication vector of TxGNN, or plain dot product |
-| `--target` | text (`breast`) | pattern of the target diseases (sub-goal 1) |
-| `--skip-cv` | – | skip the PAM50 cross-validation |
-| `--anchor` | `none` `breast` `subtype` `subtype_pred` | anchored variant (default `none` = original pipeline) |
-| `--lam` | float (0.5) | weight of the patient-specific deviation |
-| `--anchor-node` | text | anchor node name (default `breast cancer`) |
-| `--cv-baseline` | – | add reference CVs: raw expression, binary signature |
+| `run` | `k`, `top_n`, `degree_correct`, `emb_mode`, `improved` | full pipeline; `improved=True` turns on every improvement |
+| `specificity` | `configs` (`original`, `improved`) | AUROC per target (Basal, anti-HER2, hormone therapy) vs null controls |
+| `normal-ref` | `configs`, `align_normals` | cohort vs healthy tissue as reference |
+| `signature-diag` | `ks`, `floors`, `min_exprs`, `n_best` | signature selection grid, then the best settings in the full pipeline |
+| `bottleneck` | `std_floor_q`, `min_disease_genes` | subtype accuracy and patient similarity at every stage, decoder alone |
+| `anchor` | `anchors`, `lams`, `top` | anchored variant (`breast`, `subtype_pred`) for several `λ` |
+| `compare` | `cv` | cumulative ablation of the improvements |
+| `signature-size` | `ks`, `graph` | information kept by the signature depending on `k` |
+| `decoder` | `n_random` | rank of breast-cancer drugs from real disease nodes |
 
-Outputs (in `--out`, default `results/` relative to where the script is run):
-`evaluation_vs_nulls.csv`, `patient_rankings.csv`, `cv_results.csv` and figures. An anchored run
-writes to `results/anchor_<anchor>_lam<λ>/` and adds `personalization_vs_nulls.csv`, so the
-original results are not overwritten. `experiments.py` and `anchor_experiments.py` write
-`experiments.csv` and `anchor_experiments.csv`; `decoder_diagnostic.py` writes
-`decoder_diagnostic.csv`.
-
-`summary_plots.py` reads these CSVs (plus `cv_results_with_baselines.csv`, the `cv_results.csv`
-of a `--cv-baseline` run) and writes `figures/summary_1…6_*.png`.
+Outputs: tables in `results/<action>/` and figures in `figures/<action>/` (`run` writes to
+`results/run/` or `results/improved/`), e.g. `evaluation_vs_nulls.csv`, `cv_results.csv`,
+`patient_specificity.csv`, `normal_ref_summary.csv`, `bottleneck_stages.csv`,
+`anchor_summary.csv`, `compare_versions.csv`, `decoder_diagnostic.csv`.
 
 ---
 
-## Main results (transcriptomics, k = 100, default settings)
+## Main results (transcriptomics, k = 100)
 
 | Question | Result |
 |---|---|
-| Sub-goal 1: breast disease in the top-10 diseases | 0.4 % of patients, not above null controls |
-| PAM50 subtype from raw expression / signature / signature → graph / nulls | balanced acc. 0.76 / 0.52 / 0.52 / 0.20 |
-| Breast drugs, median rank (of 7,957): most connected breast node (`hereditary breast ovarian cancer syndrome`, 1,156 genes) / `breast cancer` node (1,074 genes) / original `mix` / random disease | 19 / 2,485 / 6,732 / 6,930 |
-| Original method 2 (`genes`): real signatures vs random / degree-matched genes | 502 vs 573 / 527: not patient-specific |
-| Anti-HER2, median rank in Her2 vs others (anchor `subtype_pred`, λ = 1) | 608 vs 3,290 — driven by the anchor, not above nulls |
-| Hormone therapy, gain over nulls (`diseases` / `mix`, λ ≥ 1) | +150 to +230 ranks: small |
+| Sub-goal 1: breast disease in the top-10 diseases | original 0.4 % of patients (below null controls, ~1 %); healthy-tissue reference + `min_disease_genes` 13–15 % vs ~1.5 % for nulls |
+| PAM50 subtype (balanced acc.) at each stage: expression / signature / diseases / pseudo-disease / drugs; nulls | cohort reference 0.75 / 0.63 / 0.50 / 0.44 / 0.37; healthy reference 0.75 / 0.67 / 0.58 / 0.54 / 0.50; nulls ~0.20 |
+| Breast drugs, median rank (of 7,957): `hereditary breast ovarian cancer syndrome` node / `breast cancer` node / pseudo-disease, healthy reference / original `mix` / random disease | 19 / 2,485 / 5,662 / 6,732 / 6,930 |
+| Patient specificity (AUROC): Basal disease / anti-HER2 in Her2 / hormone therapy in luminal | original 0.50 / 0.50 / 0.55; healthy reference (up genes) 0.65 / 0.58 / 0.62 |
+| Drug correction (`null_z`): breast drugs, median rank, real vs nulls | 2,760 vs ~2,950: the gain is mostly not patient-specific |
+| Better signature (`signature-diag`): known breast genes in the signature vs downstream drugs | up to 8× enrichment, but drug ranks stay at the null level (~3,000) |
+| Anchor `breast cancer`, λ = 0.25: median rank real vs nulls; hormone therapy / anti-HER2 AUROC | 1,106 vs 1,130; 0.59 (nulls ~0.50) / 0.56 |
+| Anchor `subtype_pred`: anti-HER2 AUROC | 0.88–0.90 — driven by the subtype classifier, nulls reach the same |
 
-In short: the graph keeps the subtype information of the signature, but the top-k signature loses
-about a third of it; the TxGNN decoder ranks well from a real disease node, the averaged
-pseudo-disease does not; anchoring fixes the base ranking, while patient-level personalisation
-beyond the subtype remains weak.
+In short: the healthy-tissue reference makes the signature biologically sounder and clearly
+improves the disease side, but the patient's information erodes at every stage and the averaged
+pseudo-disease is read by the TxGNN decoder like a random disease, so drugs stay close to the
+null controls. Anchoring on a real disease node fixes the base ranking; the patient adds a small
+but significant signal for hormone therapy, and little beyond the subtype.
 
 ---
 
 ## Repository structure
 
 - `Pipeline/`
-  - `load_data.py` — loading of the knowledge graph and TCGA omics, gene-symbol mapping, synthetic data
-  - `model.py` — signature, Personalized PageRank, pseudo-disease embedding (plain or anchored), drug scoring, `PatientToDrugModel`
-  - `relations.py` — finds the `indication` row of TxGNN's `w_rels`
-  - `evaluation.py` — sub-goal 1 (hit@k), sub-goal 2 (rank of reference drugs) and personalisation metrics, vs null controls
-  - `experiments.py` — grid over k, degree correction, top_n and method 1 / 2
-  - `anchor_experiments.py` — grid over anchor, λ and method for the anchored variant
-  - `decoder_diagnostic.py` — rank of breast-cancer drugs when the decoder gets real disease nodes (with their degree)
-  - `analysis.py` — subtype specificity, permutation test, null signatures, degree bias
-  - `cross_validation.py` — stratified CV: predicting PAM50 subtypes from disease scores, reference CVs, out-of-fold subtype prediction
-  - `summary_plots.py` — summary figures from the result CSVs
-  - `plotting.py`, `tools.py`, `main.py`
-- `Exploration/Tester.ipynb` — data exploration
-- `results/`, `figures/` — outputs
+  - `main.py` — single entry point, one action per experiment (settings in `ACTION_SETTINGS`)
+  - `load_data.py` — reading of the knowledge graph, TCGA omics and healthy tissue
+  - `clean_data.py` — ids → gene symbols, patients × genes matrix, tumour / normal alignment (`load_inputs`)
+  - `model.py` — signature, Personalized PageRank, pseudo-disease embedding (plain or anchored), indication vector, drug scoring, `PatientToDrugModel` and `ImprovedPatientToDrugModel`
+  - `analysis.py` — metrics, null controls, cross-validation, specificity (AUROC, bootstrap, permutation), bottleneck and anchor experiments
+  - `plotting.py` — all the figures
+  - `tools.py` — small computation helpers
+  - `signature_denoising.py`, `signature_experiments.py` — signature study (`Exploration/signature_study.ipynb`)
+  - `eigen_spectrum.py` — eigenvalue spectrum of the gene covariance vs Marchenko–Pastur
+- `Exploration/` — data exploration notebooks
+- `results/`, `figures/` — outputs; `figure_archive/` — figures of earlier runs; `logs/` — run logs
 - `Data/` — local data (not versioned)
 
 ---
 
 ## Known limitations
 
-- All TCGA samples are primary tumours (PAM50 `Normal` is the normal-like subtype, not healthy
-  tissue): z-scores are computed **within the cohort**, so the signature captures what differs
-  between patients, not what is shared by all breast cancers.
-  `PatientToDrugModel.fit(X, X_ref=...)` accepts an external reference (e.g. normal tissue) if available.
+- Only 113 healthy-tissue samples are available, normalised separately from the tumours: a
+  global tumour / normal offset is removed (`align_normals`) and a floor is put on the reference
+  std, but the healthy reference stays noisier than the cohort one.
 - In TxGNN, 133 of the 158 breast diseases (including the luminal A/B and basal-like subtype
   nodes) have no gene edge, so the PageRank cannot reach them.
 - There is no patient-level drug response: personalisation is judged against clinical guidelines
@@ -197,3 +205,4 @@ beyond the subtype remains weak.
 ## Authors
 
 Célia Budelot, Manon Cesbron Darnaud, Lucas Firouzi
+ 
