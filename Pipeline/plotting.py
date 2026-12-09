@@ -505,7 +505,7 @@ def plot_specificity(res: pd.DataFrame, path):
                          [100 * (vi["ci_high"] - vi["hit10"]) for vi in v]], capsize=2)
         ax.set_xticks(x, configs, rotation=25 if len(configs) > 2 else 0, ha="right" if len(configs) > 2 else "center")
         ax.set_ylabel("% de patientes")
-        ax.set_title("Maladie « breast » dans le top 10\n(bleu = réel ; gris clair / foncé = hasard / même degré)",
+        ax.set_title("Maladie « breast » dans le top 10\n(bleu = réel ; gris = hasard / même degré)",
                      fontsize=9)
     for a in axes:
         a.spines[["top", "right"]].set_visible(False)
@@ -950,20 +950,20 @@ def fig_normal_summary(summary: pd.DataFrame, per_patient: pd.DataFrame, spec: p
     """
     fig, axes = plt.subplots(2, 3, figsize=(16, 8.4))
     sets = [c[4:] for c in summary.columns if c.startswith("pct_")]
-    titles = {"literature": "gènes connus du cancer du sein (PAM50 + drivers)",
-              "graph": f"gènes reliés à une maladie « {target} » dans le graphe"}
+    titles = {"literature": "gènes connus du sein\n    (PAM50 + drivers)",
+              "graph": f"gènes reliés à une maladie\n    « {target} » dans le graphe"}
     for ax, s in zip(axes[0, :2], (sets + [None])[:2]):
         if s is None:
             ax.axis("off")
             continue
         _cond_bars(ax, summary, configs, f"pct_{s}", label_real="{:.1f}")
         ax.set_ylabel("% des gènes de la signature")
-        ax.set_title(f"{'AB'[sets.index(s)]}. Signature : part de {titles.get(s, s)}", fontsize=9.5)
+        ax.set_title(f"{'AB'[sets.index(s)]}. Signature : part de {titles.get(s, s)}")
     ax = axes[0, 2]
     _cond_bars(ax, summary, configs, "hit@10", 100)
     ax.set_ylabel("% de patientes")
     ax.set_ylim(0, 105)
-    ax.set_title(f"C. Sous-objectif 1 : une maladie « {target} » dans le top 10")
+    ax.set_title(f"C. Sous-objectif 1 : une maladie\n    « {target} » dans le top 10")
 
     ax = axes[1, 0]
     real = per_patient[per_patient.condition == "real"]
@@ -1005,6 +1005,156 @@ def fig_normal_summary(summary: pd.DataFrame, per_patient: pd.DataFrame, spec: p
     fig.suptitle("Tissu sain comme référence : la signature réelle fait-elle mieux que des gènes au hasard ?",
                  fontweight="bold", x=0.01, ha="left")
     fig.tight_layout(rect=(0, 0.04, 1, 0.97))
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    print(f"  {path}")
+
+
+@_style(**NR_RC)
+def fig_signature_grid(grid: pd.DataFrame, path):
+    """
+    Effect of the selection settings on the signature: one row per k, one panel per metric,
+    x = std floor, one line per expression filter.
+    ---
+    Input:
+    - grid (type:pandas.DataFrame): Output of analysis.signature_grid
+    - path (type:pathlib.Path or str): Output PNG file
+    ---
+    Output:
+    - None
+    """
+    sets = [c[7:] for c in grid.columns if c.startswith("enrich_")]
+    metrics = [("marker_recall", "Gènes marqueurs retrouvés\n(% des patientes du bon sous-type)")]
+    metrics += [(f"enrich_{s}", f"Enrichissement en gènes {'connus du sein' if s == 'literature' else 'breast du graphe'}\n(× le hasard)")
+                for s in sets]
+    metrics += [("subtype_spec", "Signatures propres au sous-type\n(Jaccard intra − inter)")]
+    metrics = [(c, t) for c, t in metrics if grid[c].notna().any()]
+    ks = sorted(grid["k"].unique())
+    mes = sorted(grid["min_expr"].unique())
+    fig, axes = plt.subplots(len(ks), len(metrics), figsize=(4.2 * len(metrics), 3.3 * len(ks)), squeeze=False)
+    for i, k in enumerate(ks):
+        for j, (col, title) in enumerate(metrics):
+            ax = axes[i, j]
+            for c, me in zip(CONFIG_COLORS, mes):
+                d = grid[(grid.k == k) & (grid.min_expr == me)].sort_values("std_floor_q")
+                ax.plot(d["std_floor_q"], d[col], "o-", color=c, lw=2, ms=6,
+                        label=f"filtre expression ≥ quantile {me:g}" if me > 0 else "sans filtre d'expression")
+            if col.startswith("enrich_"):
+                ax.axhline(1, color=INK, lw=0.8, ls="--")
+            ax.set_xticks(sorted(grid["std_floor_q"].unique()))
+            ax.grid(color="#e6e6e6", lw=0.6)
+            ax.set_axisbelow(True)
+            if i == 0:
+                ax.set_title(title, fontsize=9.5)
+            if i == len(ks) - 1:
+                ax.set_xlabel("plancher de l'écart-type normal (std_floor_q)")
+            if j == 0:
+                ax.set_ylabel(f"k = {k} gènes", fontweight="bold")
+    h, lab = axes[0, 0].get_legend_handles_labels()
+    fig.legend(h, lab, loc="lower center", ncol=len(lab), fontsize=8.5, frameon=False)
+    fig.suptitle("Sélection de la signature (réf. tissu normal, gènes ↑) : quels réglages font remonter la biologie ?",
+                 fontweight="bold", x=0.01, ha="left")
+    fig.tight_layout(rect=(0, 0.05, 1, 0.96))
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    print(f"  {path}")
+
+
+#############################
+#------------ 8. Where is the information lost? (main.py bottleneck) --------------------#
+#############################
+@_style(**NR_RC)
+def fig_bottleneck(stages: pd.DataFrame, dec_pipe: pd.DataFrame, dec_nodes: pd.DataFrame, stage_labels: list,
+                   n_classes: int, n_drugs: int, path, gap_tol: float = 0.03):
+    """
+    Information left at every stage of the pipeline (real signatures vs null controls), one row
+    per configuration, and the decoder alone on real disease nodes vs on the pseudo-diseases.
+    ---
+    Input:
+    - stages (type:pandas.DataFrame): config, condition, stage, balanced_accuracy, similarity
+    - dec_pipe (type:pandas.DataFrame): config, condition, median_rank (decoder on the pseudo-diseases)
+    - dec_nodes (type:pandas.DataFrame): input, kind, median_rank (decoder on real nodes)
+    - stage_labels (type:list): (stage key, label) in pipeline order
+    - n_classes (type:int): Number of subtypes (chance level)
+    - n_drugs (type:int): Number of drugs (chance rank = n / 2)
+    - path (type:pathlib.Path or str): Output PNG file
+    - gap_tol (type:float): The information is 'lost' at the first stage after the signature where
+      real - best control < gap_tol (balanced accuracy)
+    ---
+    Output:
+    - None
+    """
+    configs = list(dict.fromkeys(stages["config"]))
+    keys = [k for k, _ in stage_labels]
+    x_of = {k: i for i, k in enumerate(keys)}
+    fig = plt.figure(figsize=(17, 4.3 * len(configs) + 0.6))
+    gs = fig.add_gridspec(len(configs), 3, width_ratios=[1, 1, 1.15])
+    for r, cfg in enumerate(configs):
+        d = stages[stages.config == cfg]
+        lost = None
+        for k in keys[2:]:  # first stage after the signature where real ~ controls
+            v = d[d.stage == k].set_index("condition")["balanced_accuracy"]
+            if "real" in v and len(v) > 1 and v["real"] - v.drop("real").max() < gap_tol:
+                lost = k
+                break
+        for j, (col, ylab, ylim) in enumerate([
+                ("balanced_accuracy", "sous-type PAM50 retrouvé\n(balanced accuracy, CV 5 plis)", (0, 1.12)),
+                ("similarity", "ressemblance entre patientes\n(Spearman moyen ; 1 = même sortie)", (0, 1.12))]):
+            ax = fig.add_subplot(gs[r, j])
+            if lost is not None:
+                ax.axvspan(x_of[lost] - 0.5, len(keys) - 0.5, color="#fbe3e3", lw=0, zorder=0)
+                if j == 0:
+                    ax.text(x_of[lost] - 0.4, 1.08, "la patiente n'apporte plus rien\n(réel = gènes au hasard)",
+                            va="top", fontsize=8, color="#b42318", fontweight="bold")
+            for c, (lab, color) in NR_COND.items():
+                dc = d[d.condition == c].set_index("stage").reindex(keys)
+                ax.plot(range(len(keys)), dc[col], "o-", color=color, lw=2.2 if c == "real" else 1.6,
+                        ms=7 if c == "real" else 6, label=lab, zorder=3 if c == "real" else 2)
+                if c == "real":
+                    for xi, vi in enumerate(dc[col]):
+                        if pd.notna(vi):
+                            ax.annotate(f"{vi:.2f}", (xi, vi), xytext=(0, 7), textcoords="offset points",
+                                        ha="center", fontsize=7.5, color=INK)
+            if col == "balanced_accuracy":
+                ax.axhline(1 / n_classes, color=INK, ls="--", lw=0.8)
+                ax.text(len(keys) - 0.55, 1 / n_classes + 0.01, "hasard", ha="right", fontsize=7.5, color=INK2)
+            ax.set_ylim(*ylim)
+            ax.set_xlim(-0.5, len(keys) - 0.5)
+            ax.set_xticks(range(len(keys)), [lab for _, lab in stage_labels] if r == len(configs) - 1 else [],
+                          fontsize=8)
+            ax.set_ylabel(ylab)
+            ax.grid(axis="y", color="#e6e6e6", lw=0.6)
+            ax.set_axisbelow(True)
+            letter = "AB"[j] if r == 0 else "DE"[j]
+            ax.set_title(f"{letter}. {cfg}\n    " + ("que sait-on encore de la patiente ?" if j == 0
+                                                       else "les patientes ont-elles des sorties différentes ?"))
+            ax.set_yticks(np.arange(0, 1.01, 0.2))
+            if r == 0 and j == 0:
+                ax.legend(fontsize=8, frameon=False, loc="lower left")
+
+    ax = fig.add_subplot(gs[:, 2])
+    rows = [(r["input"], r["median_rank"], REAL_BLUE if r["kind"] == "vrai nœud" else "#c8c8c8")
+            for _, r in dec_nodes.iterrows()]
+    for _, r in dec_pipe.iterrows():
+        lab = f"pipeline {r['config']}\n{NR_COND[r['condition']][0]}"
+        rows.append((lab, r["median_rank"], "#f47230" if r["condition"] == "real" else "#8c8c8c"))
+    rows.sort(key=lambda t: t[1])
+    y = np.arange(len(rows))[::-1]
+    ax.barh(y, [t[1] for t in rows], color=[t[2] for t in rows], edgecolor="white", height=0.75)
+    for yi, t in zip(y, rows):
+        ax.text(t[1] + n_drugs * 0.01, yi, f"{t[1]:.0f}", va="center", fontsize=8, color=INK)
+    ax.set_yticks(y, [t[0] for t in rows], fontsize=8)
+    ax.axvline(n_drugs / 2, color=INK, ls="--", lw=0.8)
+    ax.text(n_drugs / 2, len(rows) - 0.3, " hasard (n/2)", fontsize=7.5, color=INK2, va="bottom")
+    ax.set_xlim(0, n_drugs * 1.08)
+    ax.set_xlabel(f"rang médian des médicaments du sein (sur {n_drugs} ; plus bas = mieux)")
+    ax.set_title("C. Le décodeur TxGNN seul :\n    vrais nœuds maladie vs pseudo-maladies")
+    handles = [plt.Rectangle((0, 0), 1, 1, color=c) for c in (REAL_BLUE, "#f47230", "#8c8c8c", "#c8c8c8")]
+    ax.legend(handles, ["vrai nœud maladie", "pseudo-maladie (signature réelle)",
+                        "pseudo-maladie (gènes au hasard)", "maladie au hasard"],
+              fontsize=7.5, frameon=False, loc="lower right")
+    fig.suptitle("Où le pipeline perd-il l'information de la patiente ?", fontweight="bold", x=0.01, ha="left")
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
     fig.savefig(path, dpi=150)
     plt.close(fig)
     print(f"  {path}")

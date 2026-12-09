@@ -15,8 +15,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from load_data import (PAM50, KnowledgeGraph, load_kg, load_normals, load_omics, make_synthetic,
-                       make_synthetic_with_normals)
+from load_data import PAM50, KnowledgeGraph, load_kg, load_normals, load_omics
 
 
 #############################
@@ -131,7 +130,7 @@ def to_gene_matrix(name: str, expr: pd.DataFrame, mapping: pd.Series | None) -> 
         G.columns = [protein_to_symbol(c) for c in expr.columns]
     else:
         raise NotImplementedError(
-            f"'{name}' : il faut d'abord annoter les sondes CpG -> gènes (manifeste Illumina 450K).")
+            f"'{name}': the CpG probes must first be mapped to genes (Illumina 450K manifest).")
     return collapse_duplicate_columns(G)
 
 
@@ -203,9 +202,9 @@ def build_gene_matrix(omics: dict, mapping: pd.Series | None = None, normals: di
             X_norm = X_norm.reindex(columns=X.columns)
             print(f"Tissu normal : {X_norm.shape[0]} échantillons x {X_norm.shape[1]} gènes")
         else:
-            print(f"⚠️ seulement {len(common)} échantillons normaux communs à toutes les omiques -> pas de référence")
+            print(f"⚠️ only {len(common)} normal samples shared by all the omics -> no reference")
     elif normals:
-        print(f"⚠️ tissu normal absent pour {[n for n in omics if n not in normals]} -> pas de référence")
+        print(f"⚠️ no normal tissue for {[n for n in omics if n not in normals]} -> no reference")
     return X, meta, X_norm
 
 
@@ -225,7 +224,7 @@ def fill_missing_reference(X_norm: pd.DataFrame, X: pd.DataFrame, seed: int = 0)
     miss = X_norm.isna().any(axis=0)
     if not miss.any():
         return X_norm
-    print(f"⚠️ {int(miss.sum())} gènes sans valeur dans le tissu normal -> référence = cohorte pour ces gènes")
+    print(f"⚠️ {int(miss.sum())} genes without value in the normal tissue -> reference = cohort for these genes")
     rows = np.random.default_rng(seed).choice(len(X), len(X_norm), replace=len(X) < len(X_norm))
     X_norm = X_norm.copy()
     X_norm.loc[:, miss] = X.loc[:, miss].to_numpy()[rows]
@@ -285,7 +284,7 @@ def load_inputs(args, out: Path, with_ref: bool = False):
     Load the graph and the omics and return everything the experiments need.
     ---
     Input:
-    - args (type:argparse.Namespace): Options: synthetic, data_dir, omics, mapping_csv, optional zref / tumor_only
+    - args (type:argparse.Namespace): Options: data_dir, omics, mapping_csv, optional zref / tumor_only
     - out (type:pathlib.Path): Output folder (used for the Ensembl mapping cache)
     - with_ref (type:bool): If True, also return the z-score reference (normal tissue).
       With args.zref == 'normal', the normal tissue is taken from Data/normal_<omics>.pkl if present,
@@ -305,23 +304,17 @@ def load_inputs(args, out: Path, with_ref: bool = False):
     zref = getattr(args, "zref", "cohort")
     tumor_only = getattr(args, "tumor_only", False) or zref == "normal"
     X_norm = None  # normal tissue read from separate files (Data/normal_<omics>.pkl)
-    if args.synthetic:
-        if zref == "normal" or tumor_only or getattr(args, "synthetic_normals", False):
-            X_df, meta, kg, expected = make_synthetic_with_normals()
-        else:
-            X_df, meta, kg, expected = make_synthetic()
-    else:
-        data = Path(args.data_dir)
-        kg = load_kg(data / "TxGNN")
-        omics = load_omics(data / "TCGA_BRCA", args.omics)
-        mapping = None
-        if "transcriptomics" in omics:
-            ens = strip_ensembl_version(omics["transcriptomics"]["expr"].columns)
-            mapping = ensembl_to_symbol(ens, cache=out / "ensembl2symbol.csv", mapping_csv=args.mapping_csv)
-        normals = load_normals(data, args.omics) if zref == "normal" else None
-        X_df, meta, X_norm = build_gene_matrix(omics, mapping, normals,
-                                               align_normals=getattr(args, "align_normals", True))
-        expected = EXPECTED_DRUGS_BRCA
+    data = Path(args.data_dir)
+    kg = load_kg(data / "TxGNN")
+    omics = load_omics(data / "TCGA_BRCA", args.omics)
+    mapping = None
+    if "transcriptomics" in omics:
+        ens = strip_ensembl_version(omics["transcriptomics"]["expr"].columns)
+        mapping = ensembl_to_symbol(ens, cache=out / "ensembl2symbol.csv", mapping_csv=args.mapping_csv)
+    normals = load_normals(data, args.omics) if zref == "normal" else None
+    X_df, meta, X_norm = build_gene_matrix(omics, mapping, normals,
+                                           align_normals=getattr(args, "align_normals", True))
+    expected = EXPECTED_DRUGS_BRCA
 
     X_df, col_nodes = align_to_kg(X_df, kg)
     if X_norm is not None:
@@ -332,8 +325,8 @@ def load_inputs(args, out: Path, with_ref: bool = False):
     keep = pd.notna(labels)
     print(f"Types d'échantillons : {pd.Series(kinds).value_counts().to_dict()}")
     if (normal & keep).any() and not tumor_only:
-        print(f"⚠️ {int((normal & keep).sum())} échantillons de TISSU NORMAL sont traités comme des patientes "
-              f"(avec le PAM50 de la tumeur). Utiliser --tumor-only ou --zref normal.")
+        print(f"⚠️ {int((normal & keep).sum())} NORMAL TISSUE samples are treated as patients "
+              f"(with the PAM50 of the tumour). Use tumor_only=True or zref='normal'.")
     excluded = keep & normal if tumor_only else np.zeros(len(keep), dtype=bool)
     if tumor_only:
         keep &= ~normal
@@ -346,7 +339,7 @@ def load_inputs(args, out: Path, with_ref: bool = False):
             X_ref = X_df.to_numpy(dtype=np.float32)[normal]
             print(f"Référence des z-scores : {len(X_ref)} échantillons de tissu normal")
         else:
-            print(f"⚠️ --zref normal : seulement {int(normal.sum())} échantillons normaux -> référence = cohorte")
+            print(f"⚠️ zref='normal': only {int(normal.sum())} normal samples -> reference = cohort")
     X, labels = X_df.to_numpy(dtype=np.float32)[keep], labels[keep].astype(str)
     counts = {k: int(v) for k, v in pd.Series(labels).value_counts().items()}
     print(f"{len(labels)} patientes | {X.shape[1]} gènes | sous-types : {counts}")

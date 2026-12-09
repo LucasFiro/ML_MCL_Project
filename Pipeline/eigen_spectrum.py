@@ -39,7 +39,6 @@ def mp_density(lam, gamma):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--synthetic", action="store_true")
     p.add_argument("--data-dir", default="Data")
     p.add_argument("--omics", nargs="+", default=["transcriptomics"])
     p.add_argument("--mapping-csv", default=None)

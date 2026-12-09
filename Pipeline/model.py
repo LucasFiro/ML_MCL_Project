@@ -155,7 +155,7 @@ def build_ppr_graph(kg: KnowledgeGraph, relations=DEFAULT_PPR_RELATIONS) -> PPRG
     """
     e = kg.edges[kg.edges["relation"].isin(relations)]
     if e.empty:
-        raise ValueError(f"Aucune arête pour {relations}. Relations dispo : {kg.edges['relation'].unique()}")
+        raise ValueError(f"No edge for {relations}. Available relations: {kg.edges['relation'].unique()}")
     used = np.unique(np.concatenate([e["x_index"].to_numpy(), e["y_index"].to_numpy()]))
     local_of = np.full(len(kg.nodes), -1, dtype=np.int64)
     local_of[used] = np.arange(len(used))
@@ -185,7 +185,7 @@ def _degree_mode(degree_correct) -> str:
     """
     if isinstance(degree_correct, bool):
         return "stationary" if degree_correct else "none"
-    assert degree_correct in DEGREE_MODES, f"degree_correct doit être dans {DEGREE_MODES}"
+    assert degree_correct in DEGREE_MODES, f"degree_correct must be in {DEGREE_MODES}"
     return degree_correct
 
 
@@ -382,7 +382,7 @@ def indication_vector(kg: KnowledgeGraph, mode: str = "auto"):
     try:
         table = find_relation_row(kg, "indication")
     except ValueError as e:
-        print(f"⚠️ {e} -> produit scalaire simple")
+        print(f"⚠️ {e} -> plain dot product")
         return None
     print(table.head(4).to_string(index=False))
     best = table[table["row"] != "dot product (no w_rel)"].iloc[0]
@@ -415,7 +415,7 @@ def find_disease(kg: KnowledgeGraph, name: str) -> int:
     dis = kg.nodes_of_type(DISEASE)
     hit = dis[np.char.lower(kg.names(dis).astype(str)) == name.lower()]
     if len(hit) == 0:
-        raise ValueError(f"Aucune maladie nommée '{name}' dans le graphe.")
+        raise ValueError(f"No disease named '{name}' in the graph.")
     return int(hit[0])
 
 
@@ -518,10 +518,10 @@ class PatientToDrugModel:
         self.degree_mode = _degree_mode(degree_correct)
         self.emb_mode, self.rel = emb_mode, rel
         self.n_null, self.seed = n_null, seed
-        assert anchor in ANCHOR_MODES, f"anchor doit être dans {ANCHOR_MODES}"
+        assert anchor in ANCHOR_MODES, f"anchor must be in {ANCHOR_MODES}"
         self.anchor, self.lam = anchor, lam
         self.anchor_node, self.subtype_nodes = anchor_node, subtype_nodes
-        assert seed_weight in ("uniform", "z"), "seed_weight doit être 'uniform' ou 'z'"
+        assert seed_weight in ("uniform", "z"), "seed_weight must be 'uniform' or 'z'"
         self.seed_weight = seed_weight  # 'z': every start gene weighs its |z| in the PageRank
 
     def fit(self, X: np.ndarray, X_ref: np.ndarray | None = None):
@@ -643,7 +643,7 @@ class PatientToDrugModel:
         pseudo = pseudo_disease_embedding(self.kg, self.graph, seeds, dis, self.emb_mode, self.top_n)
         if self.anchor != "none":
             if self.anchor == "subtype" and subtypes is None:
-                raise ValueError("anchor='subtype' : passer `subtypes` à predict().")
+                raise ValueError("anchor='subtype': pass `subtypes` to predict().")
             A = anchor_embeddings(self.kg, len(seeds), subtypes if self.anchor == "subtype" else None,
                                   self.anchor_node, self.subtype_nodes)
             pseudo = anchored_pseudo(A, pseudo, self.center_, self.scale_, self.lam)
@@ -689,7 +689,7 @@ class ImprovedPatientToDrugModel(PatientToDrugModel):
         - None
         """
         super().__init__(*args, **kwargs)
-        assert drug_correct in DRUG_CORRECT_MODES, f"drug_correct doit être dans {DRUG_CORRECT_MODES}"
+        assert drug_correct in DRUG_CORRECT_MODES, f"drug_correct must be in {DRUG_CORRECT_MODES}"
         self.X_ref, self.min_disease_genes = X_ref, min_disease_genes
         self.drug_correct, self.n_drug_null = drug_correct, n_drug_null
         self.extractor.std_floor_q = std_floor_q

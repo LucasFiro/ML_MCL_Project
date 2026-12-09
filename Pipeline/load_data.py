@@ -1,8 +1,9 @@
 """
-Reading of the raw files: TxGNN graph, TCGA-BRCA omics, and a synthetic dataset for tests.
+###########################################################################
+Reading of the raw files: TxGNN graph, TCGA-BRCA omics and normal tissue.
 
-Nothing is transformed here (no z-score, no identifier conversion): that is the job of
-clean_data.py.
+Nothing is transformed here, modification on data are made in clean_data.py
+###########################################################################
 """
 from __future__ import annotations
 
@@ -13,15 +14,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from tools import make_rng
-
 PAM50 = "paper_BRCA_Subtype_PAM50"
 GENE, DISEASE, DRUG = "gene/protein", "disease", "drug"
 
 
-#############################
+###################################################
 #------------ Knowledge graph --------------------#
-#############################
+###################################################
 @dataclass
 class KnowledgeGraph:
     """
@@ -80,7 +79,7 @@ class KnowledgeGraph:
         """
         node_idx = np.asarray(node_idx)
         types = np.unique(self.node_type[node_idx])
-        assert len(types) == 1, f"embed() attend un seul type de nœud, reçu {types}"
+        assert len(types) == 1, f"embed() expects a single node type, got {types}"
         t_idx = self.nodes.loc[node_idx, "type_idx"].to_numpy().astype(int)
         return self.emb[types[0]][t_idx]
 
@@ -164,7 +163,7 @@ def load_kg(txgnn_dir) -> KnowledgeGraph:
     nodes = nodes.reset_index().merge(ids, on=["node_type", "node_id"], how="left").set_index("node_index")
     miss = nodes["type_idx"].isna().mean()
     if miss > 0.01:
-        print(f"⚠️ {miss:.1%} des nœuds sans type_idx : vérifier le format des identifiants.")
+        print(f"⚠️ {miss:.1%} of the nodes without type_idx: check the format of the identifiers.")
 
     import torch  # late import: heavy library
     raw = load_pkl(d / "node_emb.pkl")
@@ -174,9 +173,9 @@ def load_kg(txgnn_dir) -> KnowledgeGraph:
     return KnowledgeGraph(nodes, edges, emb, w_rels)
 
 
-#############################
+###################################################
 #------------ TCGA-BRCA omics --------------------#
-#############################
+###################################################
 def load_omics(brca_dir, names=("transcriptomics",)) -> dict:
     """
     Load the requested TCGA-BRCA omics pickles.
@@ -213,141 +212,10 @@ def load_normals(data_dir, names=("transcriptomics",)) -> dict:
     for n in names:
         path = Path(data_dir) / f"normal_{n}.pkl"
         if not path.exists():
-            print(f"⚠️ {path} absent : pas de tissu normal pour '{n}'")
+            print(f"⚠️ {path} not found: no normal tissue for '{n}'")
             continue
         d = load_pkl(path)
         out[n] = {"expr": d["expr"], "meta": d["meta"]}
         print(f"✔ normal_{n:<16} expr={d['expr'].shape}")
     return out
 
-
-#############################
-#------------ Synthetic dataset (tests the whole chain without real data) --------------------#
-#############################
-SYN_SUBTYPES = ["LumA", "LumB", "Basal", "Her2", "Normal"]
-
-
-def make_synthetic(n_patients=200, n_genes=600, dim=32, seed=0):
-    """
-    Build a small fake graph and patients whose expression carries a signal per subtype.
-    ---
-    Input:
-    - n_patients (type:int): Number of patients
-    - n_genes (type:int): Number of genes
-    - dim (type:int): Embedding dimension
-    - seed (type:int): Random seed
-    ---
-    Output:
-    - X(type:pandas.DataFrame): Expression matrix (patients x genes)
-    - meta(type:pandas.DataFrame): Metadata with the PAM50 subtype
-    - kg(type:KnowledgeGraph): Fake knowledge graph
-    - expected(type:dict): Subtype -> names of the drugs expected for it
-    """
-    rng = make_rng(seed)
-    subtypes = SYN_SUBTYPES
-    n_mod, mod_size = len(subtypes), 80
-    gene_mod = np.full(n_genes, -1)
-    for m in range(n_mod):
-        gene_mod[m * mod_size:(m + 1) * mod_size] = m
-
-    #############################
-    #------------ Nodes --------------------#
-    #############################
-    n_dis_per, n_dis_bg, n_drug_per, n_drug_bg = 4, 40, 2, 20
-    n_dis = n_mod * n_dis_per + n_dis_bg
-    n_drug = n_mod * n_drug_per + n_drug_bg
-    rows = []
-    for i in range(n_genes):
-        rows.append((GENE, f"{i}", f"GENE{i}", i))
-    for i in range(n_dis):
-        rows.append((DISEASE, f"D{i}", f"disease_{subtypes[i // n_dis_per]}_{i}" if i < n_mod * n_dis_per
-                     else f"disease_bg_{i}", i))
-    drug_names = []
-    for i in range(n_drug):
-        nm = f"Drug_{subtypes[i // n_drug_per]}_{i}" if i < n_mod * n_drug_per else f"Drug_bg_{i}"
-        drug_names.append(nm)
-        rows.append((DRUG, f"DB{i}", nm, i))
-    nodes = pd.DataFrame(rows, columns=["node_type", "node_id", "node_name", "type_idx"])
-    nodes.index.name = "node_index"
-    d0, r0 = n_genes, n_genes + n_dis   # global offsets (diseases, drugs)
-
-    #############################
-    #------------ Edges --------------------#
-    #############################
-    edges = []
-    same = gene_mod[:, None] == gene_mod[None, :]
-    p = np.where(same & (gene_mod[:, None] >= 0), 0.08, 0.004)
-    ii, jj = np.where(np.triu(rng.random((n_genes, n_genes)) < p, 1))
-    edges += [("protein_protein", a, b) for a, b in zip(ii, jj)]
-    for i in range(n_dis):
-        pool = np.where(gene_mod == i // n_dis_per)[0] if i < n_mod * n_dis_per else np.arange(n_genes)
-        for g in rng.choice(pool, int(rng.integers(10, 35)), replace=False):
-            edges.append(("disease_protein", d0 + i, g))
-    for i in range(n_mod * n_drug_per):  # indications: drug of a subtype -> its diseases
-        m = i // n_drug_per
-        for j in range(m * n_dis_per, (m + 1) * n_dis_per):
-            edges.append(("indication", r0 + i, d0 + j))
-    edges = pd.DataFrame(edges, columns=["relation", "x_index", "y_index"])
-    edges = pd.concat([edges, edges.rename(columns={"x_index": "y_index", "y_index": "x_index"})],
-                      ignore_index=True)
-
-    #############################
-    #------------ Embeddings --------------------#
-    #############################
-    centers = rng.normal(size=(n_mod, dim))
-    gene_emb = rng.normal(scale=0.3, size=(n_genes, dim))
-    for m in range(n_mod):
-        gene_emb[gene_mod == m] += centers[m]
-    dis_emb = np.zeros((n_dis, dim))
-    for i in range(n_dis):
-        linked = edges[(edges.relation == "disease_protein") & (edges.x_index == d0 + i)]["y_index"].to_numpy()
-        dis_emb[i] = gene_emb[linked].mean(0) + rng.normal(scale=0.1, size=dim)
-    drug_emb = rng.normal(scale=0.5, size=(n_drug, dim))
-    for i in range(n_mod * n_drug_per):
-        drug_emb[i] += centers[i // n_drug_per]
-    emb = {GENE: gene_emb.astype(np.float32), DISEASE: dis_emb.astype(np.float32),
-           DRUG: drug_emb.astype(np.float32)}
-    w_rels = rng.normal(size=(6, dim)).astype(np.float32)   # fake decoder: row 3 = "indication"
-    w_rels[3] = 1.0
-    kg = KnowledgeGraph(nodes, edges, emb, w_rels)
-
-    #############################
-    #------------ Patients --------------------#
-    #############################
-    labels = rng.choice(subtypes, n_patients, p=[.45, .2, .17, .1, .08])
-    X = rng.normal(size=(n_patients, n_genes))
-    for m, st in enumerate(subtypes):
-        X[np.ix_(labels == st, gene_mod == m)] += 1.2
-    idx = [f"P{i:04d}" for i in range(n_patients)]
-    X = pd.DataFrame(X, index=idx, columns=[f"GENE{i}" for i in range(n_genes)])
-    meta = pd.DataFrame({PAM50: labels}, index=idx)
-    expected = {st: [n for n in drug_names if f"_{st}_" in n] for st in subtypes}
-    return X, meta, kg, expected
-
-
-def make_synthetic_with_normals(n_normals: int = 40, seed: int = 1):
-    """
-    make_synthetic() plus normal tissue samples, to test the normal-tissue reference.
-    As in TCGAbiolinks, the normal samples carry the PAM50 label of a patient.
-    ---
-    Input:
-    - n_normals (type:int): Number of normal tissue samples
-    - seed (type:int): Random seed for the normal samples
-    ---
-    Output:
-    - X(type:pandas.DataFrame): Expression matrix (tumours then normal samples)
-    - meta(type:pandas.DataFrame): Metadata with PAM50 and sample_type
-    - kg(type:KnowledgeGraph): Fake knowledge graph
-    - expected(type:dict): Subtype -> names of the drugs expected for it
-    """
-    X, meta, kg, expected = make_synthetic()
-    rng = make_rng(seed)
-    module_genes = np.arange(5 * 80)  # genes of the subtype modules in make_synthetic
-    Xn = rng.normal(size=(n_normals, X.shape[1]))
-    Xn[:, module_genes] -= 0.6
-    nidx = [f"N{i:04d}" for i in range(n_normals)]
-    X = pd.concat([X, pd.DataFrame(Xn, index=nidx, columns=X.columns)])
-    meta = meta.assign(sample_type="Primary Tumor")
-    meta = pd.concat([meta, pd.DataFrame({PAM50: rng.choice(meta[PAM50].to_numpy(), n_normals),
-                                          "sample_type": "Solid Tissue Normal"}, index=nidx)])
-    return X, meta, kg, expected

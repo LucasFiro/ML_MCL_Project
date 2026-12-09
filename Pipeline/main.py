@@ -1,12 +1,15 @@
 """
 Single entry point of the project: one action per experiment.
 
-    python main.py <action> [--synthetic]
+    python main.py <action>
 
 Actions
     run                   full pipeline on one configuration
     specificity           MAIN QUESTION: is the prediction specific to the patient?
     normal-ref            healthy tissue (Data/normal_<omics>.pkl) as z-score reference vs cohort
+    bottleneck            at which stage the patient's information is lost (one figure)
+    signature-diag        which genes dominate the normal-reference signatures, and which selection
+                          settings bring the marker genes back (then PageRank on the best ones)
     compare               before / after comparison, one improvement at a time
     signature-size        signature size (k = 10 ... 5000) vs raw expression
     signature-validation  does the signature contain breast cancer genes?
@@ -22,13 +25,12 @@ Run from ML_MCL_Project/Pipeline. By default the data are read in ../Data, the t
 written in ../results/<experiment>/ and the figures in ../figures/<experiment>/.
 
 Examples
-    python main.py run --synthetic              # quick test
     python main.py run                          # original pipeline on the real data
     python main.py specificity                  # main question
     python main.py normal-ref                   # healthy tissue as reference (figures in ../figures/normal_ref)
 
 Code organisation
-    load_data.py   reading of the files (TxGNN graph, omics, synthetic dataset)
+    load_data.py   reading of the files (TxGNN graph, omics, normal tissue)
     clean_data.py  ids -> genes, patients x genes matrix, tumour / normal (load_inputs)
     model.py       signature -> PageRank -> pseudo-disease -> decoder (+ improved version)
     analysis.py    metrics, null controls, evaluation, cross-validation, experiments
@@ -54,7 +56,7 @@ from model import (DEFAULT_PPR_RELATIONS, ImprovedPatientToDrugModel, PatientToD
 #------------ Argparser new version hand made --------------------#
 ##########################################################
 #--------------------- Parse command line arguments ------------------#
-ACTIONS = ["run", "specificity", "normal-ref", "compare", "signature-size", "signature-validation",
+ACTIONS = ["run", "specificity", "normal-ref", "signature-diag", "bottleneck", "compare", "signature-size", "signature-validation",
            "experiments", "anchor-grid", "decoder", "summary", "none"]
 
 parser = argparse.ArgumentParser()
@@ -64,18 +66,12 @@ parser.add_argument(
     choices=ACTIONS,
     nargs="?",
     default="none",
-    help="Action demanded: 'run', 'specificity', 'normal-ref', 'compare', 'signature-size', 'signature-validation', "
+    help="Action demanded: 'run', 'specificity', 'normal-ref', 'signature-diag', 'bottleneck', 'compare', 'signature-size', 'signature-validation', "
          "'experiments', 'anchor-grid', 'decoder', 'summary', or 'none', for informations about each "
          "functions please refer to the README.md file in the root directory of the project."
 )
-parser.add_argument(
-    "--synthetic",
-    action="store_true",
-    help="Use the fake dataset to quickly test the whole chain."
-)
 args = parser.parse_args()
 action = args.action
-synthetic = args.synthetic
 
 
 #--------------------- Print the action demanded ---------------------#
@@ -173,8 +169,6 @@ def cmd_run(args):
     #############################
     X, labels, patients, kg, col_nodes, expected, ref = load_inputs(args, cache_dir(args), with_ref=True)
     X_ref = ref["X_ref"]
-    if args.synthetic and args.target == "breast":
-        args.target = "LumA"  # the synthetic dataset has no "breast" disease
 
     #############################
     #------------ 2. Model --------------------#
@@ -287,9 +281,9 @@ def cmd_specificity(args):
     dis_names = kg.names(graph.disease_nodes)
     drug_names = kg.names(kg.nodes_of_type(DRUG))
     print("Cibles :")
-    dis_t = an.disease_targets(dis_names, args.synthetic, sorted(set(labels)))
-    drg_t = an.drug_targets(drug_names, args.synthetic, expected)
-    breast = an.target_diseases(dis_names, "LumA" if args.synthetic else "breast")
+    dis_t = an.disease_targets(dis_names)
+    drg_t = an.drug_targets(drug_names)
+    breast = an.target_diseases(dis_names, "breast")
 
     res = []
     for cfg in args.configs:
@@ -330,10 +324,8 @@ def cmd_normal_ref(args):
     X, labels, _, kg, col_nodes, expected, ref = load_inputs(args, cache_dir(args), with_ref=True)
     X_ref = ref["X_ref"]
     if X_ref is None:
-        raise SystemExit("Aucun tissu normal : mettre normal_<omics>.pkl dans le dossier Data/.")
+        raise SystemExit("No normal tissue: put normal_<omics>.pkl in the Data/ folder.")
     literature = an.LITERATURE_GENES
-    if args.synthetic:  # no 'breast' disease nor real gene names in the fake dataset
-        args.target, literature = "LumA", None
 
     graph = build_ppr_graph(kg, DEFAULT_PPR_RELATIONS)
     rel = indication_vector(kg, args.rel)
@@ -345,8 +337,8 @@ def cmd_normal_ref(args):
     print("Listes de gènes :")
     sets = an.reference_sets(kg, col_nodes, args.target, literature)
     print("Cibles de spécificité :")
-    dis_t = an.disease_targets(dis_names, args.synthetic, sorted(set(labels)))
-    drg_t = an.drug_targets(kg.names(drug_nodes), args.synthetic, expected)
+    dis_t = an.disease_targets(dis_names)
+    drg_t = an.drug_targets(kg.names(drug_nodes))
 
     print("\nFigure de contrôle (échelle, ACP) :")
     pl.fig_normal_qc(X, X_ref, labels, fig_path(args, "normal_ref_0_controle.png"))
@@ -402,6 +394,186 @@ def cmd_normal_ref(args):
     print(verdicts.to_string(index=False))
 
 
+def _setting_name(floor, me, k):
+    """
+    Short readable name of a signature selection setting.
+    ---
+    Input:
+    - floor (type:float): std_floor_q
+    - me (type:float): min_expr
+    - k (type:int): Signature size
+    ---
+    Output:
+    - name(type:str): e.g. 'k300 σ≥q0.5 expr≥q0.25'
+    """
+    return f"k{k} σ≥q{floor:g}" + (f" expr≥q{me:g}" if me > 0 else "")
+
+
+def cmd_signature_diag(args):
+    """
+    Diagnostic of the signature selection with the normal tissue reference:
+    1. target diseases of every subtype: are they in the diffusion graph, how many genes?
+    2. genes that dominate the current signatures (and why: expression tumour / normal, std)
+    3. grid over std floor x expression filter x k, without PageRank (fast)
+    4. full evaluation (PageRank, sub-goals, specificity vs controls) of the best settings
+    ---
+    Input:
+    - args (type:argparse.Namespace): Options of the 'signature-diag' command
+    ---
+    Output:
+    - None
+    """
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    args.zref, args.tumor_only = "normal", True
+    X, labels, _, kg, col_nodes, expected, ref = load_inputs(args, cache_dir(args), with_ref=True)
+    X_ref = ref["X_ref"]
+    if X_ref is None:
+        raise SystemExit("No normal tissue: put normal_<omics>.pkl in the Data/ folder.")
+    literature = an.LITERATURE_GENES
+    gene_names = kg.names(col_nodes).astype(str)
+    graph = build_ppr_graph(kg, DEFAULT_PPR_RELATIONS)
+    pd.set_option("display.width", 250)
+    pd.set_option("display.max_columns", 30)
+
+    print("\n1. Maladies cibles des sous-types (absentes du graphe de diffusion = jamais scorées) :")
+    rep_t = an.target_disease_report(kg, graph)
+    rep_t.to_csv(out / "target_diseases.csv", index=False)
+    print(rep_t.to_string(index=False) if len(rep_t) else "  aucune")
+
+    print("Listes de gènes :")
+    sets = an.reference_sets(kg, col_nodes, args.target, literature)
+
+    print(f"\n2. Gènes qui dominent la signature actuelle ({_setting_name(0.1, 0, args.k)}) :")
+    cur = SignatureExtractor(args.k, "up", 0.0, 0.1).fit(X_ref)
+    tops = an.dominant_genes(X, cur, gene_names, sets)
+    tops.to_csv(out / "dominant_genes_current.csv", index=False)
+    print(tops.head(25).to_string(index=False))
+
+    print("\n3. Grille de réglages (sans PageRank) :")
+    grid = an.signature_grid(X, X_ref, labels, gene_names, sets, ks=tuple(args.ks), floors=tuple(args.floors),
+                             min_exprs=tuple(args.min_exprs))
+    grid.to_csv(out / "signature_grid.csv", index=False)
+    pl.fig_signature_grid(grid, fig_path(args, "signature_diag_1_grille.png"))
+    key = "marker_recall" if grid["marker_recall"].notna().any() else \
+        next(c for c in grid.columns if c.startswith("enrich_"))
+    grid = grid.sort_values([key, "subtype_spec"], ascending=False)
+    print(grid.round(3).to_string(index=False))
+
+    current = (0.1, 0.0, args.k)
+    best = [tuple(r) for r in grid[["std_floor_q", "min_expr", "k"]].itertuples(index=False)
+            if tuple(r) != current][:args.n_best]
+    for floor, me, k in best[:1]:
+        name = _setting_name(floor, me, int(k))
+        print(f"\nGènes qui dominent la signature du meilleur réglage ({name}) :")
+        ext = SignatureExtractor(int(k), "up", me, floor).fit(X_ref)
+        tb = an.dominant_genes(X, ext, gene_names, sets)
+        tb.to_csv(out / "dominant_genes_best.csv", index=False)
+        print(tb.head(25).to_string(index=False))
+
+    print(f"\n4. Évaluation complète (PageRank) : original, réglage actuel et {len(best)} meilleur(s) réglage(s)")
+    rel = indication_vector(kg, args.rel)
+    dis_names = kg.names(graph.disease_nodes)
+    drug_nodes = kg.nodes_of_type(DRUG)
+    tgt = an.target_diseases(dis_names, args.target)
+    ref_drugs = an.reference_drugs(kg, graph.disease_nodes, tgt, drug_nodes)
+    dis_t = an.disease_targets(dis_names)
+    drg_t = an.drug_targets(kg.names(drug_nodes))
+    corr = {"min_disease_genes": args.min_disease_genes, "drug_correct": "null_z"}
+    configs = {"cohorte (original)": dict(X_ref=None, sig_mode="abs", k=args.k)}
+    for floor, me, k in [current] + best:
+        configs[_setting_name(floor, me, int(k))] = dict(X_ref=X_ref, sig_mode="up", k=int(k), std_floor_q=floor,
+                                                         min_expr=me, **corr)
+    summaries, pps, specs = [], [], []
+    for name, kw in configs.items():
+        print(f"\n=== {name}")
+        model = ImprovedPatientToDrugModel(kg, graph, col_nodes, top_n=args.top_n, degree_correct=args.degree_correct,
+                                           emb_mode=args.emb_mode, rel=rel, **kw).fit(X)
+        s, pp, sp = an.normal_ref_metrics(model, X, labels, col_nodes, sets, tgt, ref_drugs, dis_t, drg_t)
+        summaries.append(s.assign(config=name))
+        pps.append(pp.assign(config=name))
+        specs.append(sp.assign(config=name))
+        print(s.set_index("condition").round(3).to_string())
+    summary = pd.concat(summaries, ignore_index=True)
+    spec = pd.concat(specs, ignore_index=True)
+    summary.to_csv(out / "signature_diag_summary.csv", index=False)
+    spec.to_csv(out / "signature_diag_specificity.csv", index=False)
+    verdicts = an.specificity_verdicts(spec)
+    verdicts.to_csv(out / "signature_diag_verdicts.csv", index=False)
+    print("\nFigures :")
+    pl.fig_normal_summary(summary, pd.concat(pps, ignore_index=True), spec, list(configs), len(drug_nodes),
+                          len(dis_names), args.target, fig_path(args, "signature_diag_2_resume.png"))
+    pl.plot_specificity(spec, fig_path(args, "signature_diag_3_specificite.png"))
+    print("\nVERDICT de spécificité :")
+    print(verdicts.to_string(index=False))
+
+
+def cmd_bottleneck(args):
+    """
+    At which stage is the patient's information lost? For every configuration and every stage
+    (expression, signature, disease scores, pseudo-disease, drug scores): PAM50 subtype predicted
+    in cross-validation and similarity between patients, real signatures vs null controls.
+    Plus the TxGNN decoder alone on real disease nodes. One figure.
+    ---
+    Input:
+    - args (type:argparse.Namespace): Options of the 'bottleneck' command
+    ---
+    Output:
+    - None
+    """
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    args.zref, args.tumor_only = "normal", True
+    X, labels, _, kg, col_nodes, _, ref = load_inputs(args, cache_dir(args), with_ref=True)
+    X_ref = ref["X_ref"]
+    graph = build_ppr_graph(kg, DEFAULT_PPR_RELATIONS)
+    rel = indication_vector(kg, args.rel)
+    drug_nodes = kg.nodes_of_type(DRUG)
+    tgt = an.target_diseases(kg.names(graph.disease_nodes), args.target)
+    ref_drugs = an.reference_drugs(kg, graph.disease_nodes, tgt, drug_nodes)
+    print(f"{len(ref_drugs)} médicaments de référence ('{args.target}')")
+
+    configs = {"original (réf. cohorte)": dict(X_ref=None, sig_mode="abs")}
+    if X_ref is not None:
+        configs["réf. tissu sain"] = dict(X_ref=X_ref, sig_mode="up", std_floor_q=args.std_floor_q,
+                                          min_disease_genes=args.min_disease_genes, drug_correct="null_z")
+    else:
+        print("⚠️ no normal tissue: only the original version is analysed")
+    stages, decs = [], []
+    for name, kw in configs.items():
+        print(f"\n=== {name}")
+        model = ImprovedPatientToDrugModel(kg, graph, col_nodes, k=args.k, top_n=args.top_n,
+                                           degree_correct=args.degree_correct, emb_mode=args.emb_mode, rel=rel,
+                                           **kw).fit(X)
+        st, dec = an.bottleneck_metrics(model, X, labels, col_nodes, ref_drugs, rel)
+        stages.append(st.assign(config=name))
+        decs.append(dec.assign(config=name))
+    stages = pd.concat(stages, ignore_index=True)
+    dec_pipe = pd.concat(decs, ignore_index=True)
+    dec_nodes = an.decoder_real_nodes(kg, ref_drugs, rel, args.target) if len(ref_drugs) else pd.DataFrame(
+        columns=["input", "kind", "median_rank"])
+    stages.to_csv(out / "bottleneck_stages.csv", index=False)
+    dec_pipe.to_csv(out / "bottleneck_decoder_pipeline.csv", index=False)
+    dec_nodes.to_csv(out / "bottleneck_decoder_nodes.csv", index=False)
+
+    pd.set_option("display.width", 220)
+    keys = [k for k, _ in an.STAGES]
+    print("\nSous-type PAM50 retrouvé (balanced accuracy CV ; hasard = "
+          f"{1 / len(set(labels)):.2f}) :")
+    print(stages.pivot_table(index=["config", "condition"], columns="stage", values="balanced_accuracy")
+          .reindex(columns=keys).round(3).to_string())
+    print("\nRessemblance entre patientes (Spearman moyen ; 1 = tout le monde a la même sortie) :")
+    print(stages.pivot_table(index=["config", "condition"], columns="stage", values="similarity")
+          .reindex(columns=keys).round(3).to_string())
+    print("\nDécodeur seul (rang médian des médicaments de référence) :")
+    print(pd.concat([dec_nodes[["input", "median_rank"]],
+                     dec_pipe.assign(input="pseudo-maladie " + dec_pipe["config"] + " / " + dec_pipe["condition"])
+                     [["input", "median_rank"]]]).round(0).to_string(index=False))
+    print("\nFigure :")
+    pl.fig_bottleneck(stages, dec_pipe, dec_nodes, an.STAGES, len(set(labels)), len(drug_nodes),
+                      fig_path(args, "bottleneck.png"))
+
+
 #############################
 #------------ compare: before / after --------------------#
 #############################
@@ -417,15 +589,11 @@ def cmd_compare(args):
     """
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    # Tumours only + normal tissue apart (the synthetic dataset gets 40 to test this path)
-    args.zref, args.tumor_only, args.synthetic_normals = "normal", True, True
+    # Tumours only + normal tissue apart
+    args.zref, args.tumor_only = "normal", True
     X, labels, _, kg, col_nodes, expected, ref = load_inputs(args, cache_dir(args), with_ref=True)
     X_orig_fit = np.vstack([X, ref["X_excluded"]])  # what the original version saw
-    if args.synthetic:
-        args.target = "LumA" if args.target == "breast" else args.target
-        groups = {st: (drugs, [st]) for st, drugs in expected.items()}
-    else:
-        groups = an.DRUG_GROUPS_BRCA
+    groups = an.DRUG_GROUPS_BRCA
 
     graph = build_ppr_graph(kg, DEFAULT_PPR_RELATIONS)
     rel = indication_vector(kg, args.rel)
@@ -547,8 +715,6 @@ def cmd_signature_validation(args):
     tag = f"_minexpr{args.min_expr:g}" if args.min_expr > 0 else ""
     X, labels, _, kg, col_nodes, _ = load_inputs(args, cache_dir(args))
     literature = an.LITERATURE_GENES
-    if args.synthetic:  # no real gene names nor 'breast' disease in the fake dataset
-        args.target, literature = "LumA", None
     graph = build_ppr_graph(kg, DEFAULT_PPR_RELATIONS)
     r = an.signature_validation(X, kg, graph, col_nodes, args.k, args.min_expr, args.target, literature)
 
@@ -580,8 +746,6 @@ def cmd_experiments(args):
     - None
     """
     out, X, labels, _, kg, col_nodes, _, graph, rel = setup(args)
-    if args.synthetic and args.target == "breast":
-        args.target = "LumA"
     res = an.run_grid(kg, graph, X, col_nodes, args.target, ks=tuple(args.ks), rel=rel)
     res.to_csv(out / "experiments.csv", index=False)
     sub1, sub2 = an.grid_summaries(res)
@@ -604,8 +768,6 @@ def cmd_anchor_grid(args):
     - None
     """
     out, X, labels, _, kg, col_nodes, expected, graph, rel = setup(args)
-    if args.synthetic and args.target == "breast":
-        args.target = "LumA"
     res, group_names = an.anchor_grid(args, X, labels, kg, graph, col_nodes, expected, rel)
     res.to_csv(out / "anchor_experiments.csv", index=False)
     an.anchor_summaries(res, group_names)
@@ -659,7 +821,7 @@ def cmd_summary(args):
         for path in (res / sub / name, res / name):
             if path.exists():
                 return path
-        raise FileNotFoundError(f"{res / sub / name} introuvable : lancer d'abord la commande correspondante")
+        raise FileNotFoundError(f"{res / sub / name} not found: run the corresponding command first")
 
     print("Figures :")
     grid = pd.read_csv(find("anchor_grid", "anchor_experiments.csv"))
@@ -683,7 +845,7 @@ def cmd_summary(args):
 #------------ Settings of every action --------------------#
 #############################
 # Shared data settings (formerly add_data_args)
-DATA_SETTINGS = dict(synthetic=synthetic, data_dir="../Data", omics=["transcriptomics"], mapping_csv=None,
+DATA_SETTINGS = dict(data_dir="../Data", omics=["transcriptomics"], mapping_csv=None,
                      fig_dir="../figures")
 # Shared model settings (formerly add_model_args)
 MODEL_SETTINGS = dict(k=100, top_n=10, degree_correct="stationary", rel="auto", target="breast")
@@ -725,6 +887,25 @@ ACTION_SETTINGS = {
         emb_mode="mix",
         configs=list(an.NORMAL_REF_CONFIGS),  # see analysis.NORMAL_REF_CONFIGS
         align_normals=True,       # remove the global tumour / normal offset (separate normalisations)
+    ),
+    "signature-diag": dict(
+        **DATA_SETTINGS, **MODEL_SETTINGS,
+        out="../results/signature_diag",
+        emb_mode="mix",
+        ks=[100, 300],                    # signature sizes of the grid (k=100 must stay: current setting)
+        floors=[0.0, 0.1, 0.25, 0.5],     # std_floor_q
+        min_exprs=[0.0, 0.25, 0.5],       # min_expr: genes under this quantile of NORMAL expression excluded
+        n_best=2,                         # best settings evaluated with the PageRank
+        min_disease_genes=3,              # 5 removed the Basal target disease itself
+        align_normals=True,
+    ),
+    "bottleneck": dict(
+        **DATA_SETTINGS, **MODEL_SETTINGS,
+        out="../results/bottleneck",
+        emb_mode="mix",
+        std_floor_q=0.1,                  # best compromise found by signature-diag
+        min_disease_genes=3,
+        align_normals=True,
     ),
     "compare": dict(
         **DATA_SETTINGS, **MODEL_SETTINGS,
@@ -780,6 +961,8 @@ ACTION_FUNCTIONS = {
     "run": cmd_run,
     "specificity": cmd_specificity,
     "normal-ref": cmd_normal_ref,
+    "signature-diag": cmd_signature_diag,
+    "bottleneck": cmd_bottleneck,
     "compare": cmd_compare,
     "signature-size": cmd_signature_size,
     "signature-validation": cmd_signature_validation,
@@ -797,6 +980,4 @@ if __name__ == "__main__":
     if action == "none":
         print("No action demanded. Please refer to the README.md file in the root directory of the project.")
     else:
-        if synthetic and action in ("decoder", "summary"):
-            print(f"Note: --synthetic is ignored by '{action}'.")
         ACTION_FUNCTIONS[action](argparse.Namespace(**ACTION_SETTINGS[action]))

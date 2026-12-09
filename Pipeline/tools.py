@@ -7,19 +7,6 @@ import numpy as np
 import pandas as pd
 
 
-def make_rng(seed: int = 0) -> np.random.Generator:
-    """
-    Create a numpy random generator with a fixed seed.
-    ---
-    Parameters:
-    - seed (type:int): Seed of the generator
-    ---
-    Returns:
-    - rng(type:numpy.random.Generator): The random generator
-    """
-    return np.random.default_rng(seed)
-
-
 def zscore(X: np.ndarray, mean=None, std=None):
     """
     Z-score every column of a matrix. Pass mean/std to reuse the statistics of a reference set.
