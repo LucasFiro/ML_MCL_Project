@@ -7,6 +7,7 @@ Nothing is transformed here, modification on data are made in clean_data.py
 """
 from __future__ import annotations
 
+import copy
 import pickle
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,6 +32,7 @@ class KnowledgeGraph:
     - edges (type:pandas.DataFrame): Edges with relation, x_index, y_index (GLOBAL indices)
     - emb (type:dict): Node type -> embedding array (n_type x dim)
     - w_rels (type:numpy.ndarray or None): One decoder vector per relation type
+    - drug_pool (type:numpy.ndarray or None): If set, the only drugs returned by nodes_of_type (see restrict_drugs)
     ---
     Output:
     - None
@@ -39,6 +41,7 @@ class KnowledgeGraph:
     edges: pd.DataFrame            # relation, x_index, y_index (GLOBAL indices)
     emb: dict                      # node type -> array (n_type, dim)
     w_rels: np.ndarray | None = None
+    drug_pool: np.ndarray | None = None
     node_type: np.ndarray = field(init=False)
 
     def __post_init__(self):
@@ -65,7 +68,9 @@ class KnowledgeGraph:
         - idx(type:numpy.ndarray): Global node indices
         """
         sub = self.nodes[(self.nodes["node_type"] == node_type) & self.nodes["type_idx"].notna()]
-        return sub.index.to_numpy()
+        idx = sub.index.to_numpy()
+        pool = getattr(self, "drug_pool", None)
+        return idx[np.isin(idx, pool)] if node_type == DRUG and pool is not None else idx
 
     def embed(self, node_idx: np.ndarray) -> np.ndarray:
         """
@@ -135,6 +140,32 @@ def load_pkl(path):
     """
     with open(path, "rb") as f:
         return pickle.load(f)
+
+
+def restrict_drugs(kg: KnowledgeGraph, pool: str = "indicated",
+                   relations=("indication",)) -> KnowledgeGraph:
+    """
+    Drug pool option: 'all' (every drug of the graph, as before) or 'indicated' (only the drugs with
+    at least one known indication). Every function that lists the drugs (score_drugs, reference
+    drugs, controls...) then ranks the drugs among this pool only. The original graph is unchanged.
+    ---
+    Input:
+    - kg (type:KnowledgeGraph): Knowledge graph
+    - pool (type:str): 'all' or 'indicated'
+    - relations (type:tuple): Edge types that count as a known indication
+    ---
+    Output:
+    - kg_pool(type:KnowledgeGraph): Same graph, drugs restricted to the pool ('all': kg itself)
+    """
+    assert pool in ("all", "indicated"), "pool must be 'all' or 'indicated'"
+    if pool == "all":
+        return kg
+    e = kg.edges[kg.edges["relation"].isin(relations)]
+    linked = np.union1d(e["x_index"].to_numpy(), e["y_index"].to_numpy())
+    new = copy.copy(kg)                       # shallow copy: the tables are shared, not duplicated
+    new.drug_pool = np.intersect1d(kg.nodes_of_type(DRUG), linked)
+    print(f"drug pool '{pool}': {len(new.drug_pool)} / {len(kg.nodes_of_type(DRUG))} drugs")
+    return new
 
 
 def load_kg(txgnn_dir) -> KnowledgeGraph:

@@ -372,3 +372,100 @@ def cached(csv: Path, compute, force: bool = False) -> pd.DataFrame:
     df = pd.DataFrame(compute(save))
     save(df.to_dict("records"))
     return df
+
+
+#############################
+#------------ Overlap profile inside the pipeline (healthy tissue reference) --------------------#
+#############################
+from model import ImprovedPatientToDrugModel, SignatureExtractor  # noqa: E402
+
+
+class OverlapSignatureExtractor(SignatureExtractor):
+    """
+    Signature built on the overlap-weighted PCA profile, expressed against a reference.
+    Only the PERSONAL part (z-scores within the cohort) is denoised; the disease part
+    (tumour mean vs reference mean) is kept as is:
+        profile = (std_T / std_ref) * z_tilde_cohort + (mean_T - mean_ref) / std_ref
+    With the cohort as reference (mean_ref = mean_T, std_ref = std_T) this is z_tilde_cohort.
+    ---
+    Input:
+    - k (type:int): Signature size
+    - mode (type:str): 'abs' (top |profile|), 'up' or 'down'
+    - r (type:int): Number of PCA directions (93 = all those out of the bulk)
+    - signed (type:bool): weights() returns the signed profile values (abs_w) instead of |values|
+    - std_floor_q (type:float): Floor of the reference std (see SignatureExtractor)
+    ---
+    Output:
+    - None
+    """
+
+    def __init__(self, k: int = 100, mode: str = "abs", r: int = 93, signed: bool = False,
+                 std_floor_q: float = 0.0):
+        super().__init__(k, mode, 0.0, std_floor_q)
+        self.r, self.signed = r, signed
+
+    def fit_cohort(self, X: np.ndarray):
+        """
+        Statistics of the tumours, PCA basis and overlap weights (personal part).
+        ---
+        Input:
+        - X (type:numpy.ndarray): Expression of the tumours (patients x genes)
+        ---
+        Output:
+        - self(type:OverlapSignatureExtractor): The fitted extractor
+        """
+        Zc, self.mean_t_, self.std_t_ = zscore(X)
+        self.V_, eig = pca_basis(Zc, self.r)
+        self.w_ = overlap_weights(eig[:self.r], X.shape[1] / X.shape[0])
+        return self
+
+    def profile(self, X: np.ndarray) -> np.ndarray:
+        """
+        Denoised profile of every patient, expressed against the reference (see the class docstring).
+        ---
+        Input:
+        - X (type:numpy.ndarray): Expression matrix (patients x genes)
+        ---
+        Output:
+        - P(type:numpy.ndarray): Matrix (patients x genes)
+        """
+        Zc, _, _ = zscore(X, self.mean_t_, self.std_t_)
+        Zt = overlap_denoise(Zc, self.V_, self.w_, self.r)
+        return (self.std_t_ / self.std_) * Zt + (self.mean_t_ - self.mean_) / self.std_
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        P = self.profile(X)
+        score = {"abs": np.abs(P), "up": P, "down": -P}[self.mode]
+        return top_k_indices(np.where(self.keep_, score, -np.inf), self.k)
+
+    def signed_values(self, X: np.ndarray, idx: np.ndarray) -> np.ndarray:
+        """Profile value (with its sign) of every selected gene."""
+        return np.take_along_axis(self.profile(X), idx, axis=1)
+
+    def weights(self, X: np.ndarray, idx: np.ndarray) -> np.ndarray:
+        v = np.take_along_axis(self.profile(X), idx, axis=1)
+        return v if self.signed else np.abs(v)
+
+
+class OverlapPatientToDrugModel(ImprovedPatientToDrugModel):
+    """
+    ImprovedPatientToDrugModel whose signature comes from OverlapSignatureExtractor.
+    signed=True: abs_w signature, PageRank started with the signed profile values.
+    ---
+    Input:
+    - r (type:int), signed (type:bool): See OverlapSignatureExtractor
+    - other arguments: as ImprovedPatientToDrugModel (X_ref, std_floor_q, min_disease_genes, ...)
+    ---
+    Output:
+    - None
+    """
+
+    def __init__(self, *args, r: int = 93, signed: bool = False, **kwargs):
+        kwargs.setdefault("seed_weight", "z" if signed else "uniform")
+        super().__init__(*args, **kwargs)
+        self.extractor = OverlapSignatureExtractor(self.extractor.k, self.extractor.mode, r, signed,
+                                                   self.extractor.std_floor_q)
+
+    def fit(self, X: np.ndarray, X_ref: np.ndarray | None = None):
+        self.extractor.fit_cohort(X)
+        return super().fit(X, X_ref)
