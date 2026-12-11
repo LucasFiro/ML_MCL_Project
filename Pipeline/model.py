@@ -113,8 +113,21 @@ class SignatureExtractor:
         Output:
         - w(type:numpy.ndarray): Matrix of |z|, same shape as idx
         """
+        return np.abs(self.signed_values(X, idx))
+
+    def signed_values(self, X: np.ndarray, idx: np.ndarray) -> np.ndarray:
+        """
+        z (with its sign) of every selected gene.
+        ---
+        Input:
+        - X (type:numpy.ndarray): Expression matrix (patients x genes)
+        - idx (type:numpy.ndarray): Selected column indices (output of transform)
+        ---
+        Output:
+        - z(type:numpy.ndarray): Matrix of z, same shape as idx
+        """
         Z, _, _ = zscore(X, self.mean_, self.std_)
-        return np.abs(np.take_along_axis(Z, idx, axis=1))
+        return np.take_along_axis(Z, idx, axis=1)
 
 
 #############################################################
@@ -485,7 +498,7 @@ class PatientToDrugModel:
                  degree_correct: bool | str = True, emb_mode: str = "mix", rel: np.ndarray | None = None,
                  n_null: int = 200, seed: int = 0, anchor: str = "none", lam: float = 0.5,
                  anchor_node: str = BREAST_NODE, subtype_nodes: dict | None = None, min_expr: float = 0.0,
-                 seed_weight: str = "uniform"):
+                 seed_weight: str = "uniform", mix_beta: float = 0.5):
         """
         Store the settings of the pipeline.
         ---
@@ -507,7 +520,10 @@ class PatientToDrugModel:
         - anchor_node (type:str): Default anchor disease
         - subtype_nodes (type:dict or None): Subtype -> anchor disease
         - min_expr (type:float): Expression quantile filter of the signature
-        - seed_weight (type:str): 'uniform' or 'z' (PageRank start weighted by |z|)
+        - seed_weight (type:str): PageRank start weights: 'uniform', 'z' (|z|), 'sign' (+1 over-expressed /
+          -1 under-expressed) or 'z_signed' (z with its sign)
+        - mix_beta (type:float): emb_mode 'mix': weight of the signature genes in the pseudo-disease
+          (1 - mix_beta = weight of the top diseases)
         ---
         Output:
         - None
@@ -521,8 +537,9 @@ class PatientToDrugModel:
         assert anchor in ANCHOR_MODES, f"anchor must be in {ANCHOR_MODES}"
         self.anchor, self.lam = anchor, lam
         self.anchor_node, self.subtype_nodes = anchor_node, subtype_nodes
-        assert seed_weight in ("uniform", "z"), "seed_weight must be 'uniform' or 'z'"
+        assert seed_weight in SEED_WEIGHTS, f"seed_weight must be one of {SEED_WEIGHTS}"
         self.seed_weight = seed_weight  # 'z': every start gene weighs its |z| in the PageRank
+        self.mix_beta = mix_beta
 
     def fit(self, X: np.ndarray, X_ref: np.ndarray | None = None):
         """
@@ -555,7 +572,7 @@ class PatientToDrugModel:
         """
         seeds = self.seeds(X)
         base = pseudo_disease_embedding(self.kg, self.graph, seeds, self.disease_scores(seeds, self.seed_weights(X)),
-                                        self.emb_mode, self.top_n)
+                                        self.emb_mode, self.top_n, getattr(self, "mix_beta", 0.5))
         self.center_ = base.mean(axis=0)
         self.scale_ = float(np.linalg.norm(base - self.center_, axis=1).mean()) + 1e-12
 
@@ -606,7 +623,11 @@ class PatientToDrugModel:
         """
         if self.seed_weight == "uniform":
             return None
-        return list(self.extractor.weights(X, self.extractor.transform(X)))
+        idx = self.extractor.transform(X)
+        if self.seed_weight == "z":
+            return list(self.extractor.weights(X, idx))
+        v = self.extractor.signed_values(X, idx)
+        return list(np.sign(v) if self.seed_weight == "sign" else v)
 
     def disease_scores(self, seeds: list, weights: list | None = None) -> np.ndarray:
         """
@@ -640,7 +661,8 @@ class PatientToDrugModel:
         seeds = self.seeds(X) if seeds is None else seeds
         # Controls (given seeds): same weights as the real signature, put on other genes
         dis = self.disease_scores(seeds, self.seed_weights(X))
-        pseudo = pseudo_disease_embedding(self.kg, self.graph, seeds, dis, self.emb_mode, self.top_n)
+        pseudo = pseudo_disease_embedding(self.kg, self.graph, seeds, dis, self.emb_mode, self.top_n,
+                                          getattr(self, "mix_beta", 0.5))
         if self.anchor != "none":
             if self.anchor == "subtype" and subtypes is None:
                 raise ValueError("anchor='subtype': pass `subtypes` to predict().")
@@ -655,6 +677,7 @@ class PatientToDrugModel:
 #------------ Improved version: subclass, the original class is unchanged --------------------#
 ###############################################################################################
 DRUG_CORRECT_MODES = ("none", "null_z")
+SEED_WEIGHTS = ("uniform", "z", "sign", "z_signed")
 
 
 class ImprovedPatientToDrugModel(PatientToDrugModel):
