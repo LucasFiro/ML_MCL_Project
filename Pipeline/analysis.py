@@ -16,6 +16,9 @@ Contents
    11. Diagnostic of the signature selection (normal tissue reference)
    12. Where is the patient's information lost? (bottleneck + decoder on real nodes)
    13. Anchored variant retested (real disease node + patient's deviation)
+   14. Disease vote vs pseudo-disease (drug scores without pseudo-disease)
+   15. Which PageRank? (degree correction x restart probability x small diseases)
+   16. Three-step summary: what the PageRank fix brings, and what the vote brings
 """
 from __future__ import annotations
 
@@ -34,9 +37,9 @@ from sklearn.preprocessing import StandardScaler
 
 from load_data import DISEASE, GENE, KnowledgeGraph
 from model import (PatientToDrugModel, SignatureExtractor, anchor_embeddings, anchored_pseudo, find_disease,
-                   known_pairs, score_drugs)
+                   known_pairs, personalized_pagerank, score_drugs, vote_drug_scores)
 from tools import (column_ranks, jaccard_from_binary, rank_matrix, spearman, top_k_indices, top_n_binary,
-                   zscore)
+                   unit, zscore)
 
 warnings.filterwarnings("ignore", category=FutureWarning)  # sklearn deprecation notices, no effect here
 
@@ -66,7 +69,7 @@ LITERATURE_GENES = sorted(set(PAM50_GENES + DRIVER_GENES))
 
 # Settings of the original and improved versions (options of main.py run)
 ORIGINAL = {"zref": "cohort", "tumor_only": False, "sig_mode": "abs", "alpha": 0.15,
-            "min_disease_genes": 0, "drug_correct": "none", "std_floor_q": 0.0}
+            "min_disease_genes": 0, "drug_correct": "none", "std_floor_q": 0.0, "drug_method": "pseudo"}
 IMPROVED = {"zref": "normal", "tumor_only": True, "sig_mode": "up", "alpha": 0.5,
             "min_disease_genes": 5, "drug_correct": "null_z", "std_floor_q": 0.1}
 
@@ -1291,4 +1294,403 @@ def anchor_comparison(model, X, labels, drg_t, ref_drugs, anchors: dict, lams, s
                                         for c, M in Ms.items()})
         name = a_name if np.isnan(lam) else f"{a_name} λ={lam:g}"
         specs.append(sp.assign(anchor=a_name, lam=lam, config=name))
+    return pd.DataFrame(rows), pd.concat(specs, ignore_index=True)
+
+
+###########################################################################################################
+#------------ 14. Disease vote vs pseudo-disease (drug scores without pseudo-disease) --------------------#
+###########################################################################################################
+# ONE fitted model, ONE PageRank per condition (real, random genes, same-degree genes): every method
+# only changes the last step (disease scores -> drug scores), so the comparison is exact.
+#     pseudo-maladie (avant)      : decoder on the pseudo-disease (emb_mode of the model)
+#     vote linéaire               : weighted sum of the decoder scores (ablation: = pseudo-disease 'diseases')
+#     vote par rangs (n maladies) : every disease ranks the drugs, reciprocal rank fusion (model.py 4 ter)
+VOTE_PSEUDO = "pseudo-maladie (avant)"
+CEILING_NODE = "breast cancer"
+
+
+def vote_method_scores(model, preds: dict, ns, with_linear: bool = True) -> dict:
+    """
+    Drug scores of every method and condition, from the SAME disease scores.
+    ---
+    Input:
+    - model (type:ImprovedPatientToDrugModel): Fitted model with drug_method='pseudo' (drug_correct='null_z' advised)
+    - preds (type:dict): Condition -> output of model.predict
+    - ns (type:list): Numbers of voting diseases tested with the rank vote
+    - with_linear (type:bool): Also the linear vote (ablation)
+    ---
+    Output:
+    - scores(type:dict): Method name -> (kind, number of voting diseases, {condition -> drug scores})
+    """
+    null_z = getattr(model, "drug_correct", "none") == "null_z"
+
+    def vote(D, n, agg):
+        return vote_drug_scores(model.kg, model.graph, D, model.rel, model.drug_mean_ if null_z else None,
+                                model.drug_std_ if null_z else None, n=n, agg=agg)[0]
+
+    out = {VOTE_PSEUDO: ("pseudo", model.top_n, {c: p["drug_scores"] for c, p in preds.items()})}
+    if with_linear:
+        out[f"vote linéaire ({model.top_n} maladies)"] = (
+            "linear", model.top_n, {c: vote(p["disease_scores"], model.top_n, "linear") for c, p in preds.items()})
+    for n in ns:
+        out[f"vote par rangs ({n} maladies)"] = ("rrf", n, {c: vote(p["disease_scores"], n, "rrf")
+                                                            for c, p in preds.items()})
+        print(f"  vote par rangs, {n} maladies : fait", flush=True)
+    return out
+
+
+def vote_ceiling_rank(model, ref_drugs, node: str = CEILING_NODE) -> float:
+    """
+    Median rank of the reference drugs when the decoder receives the REAL node 'breast cancer'
+    (same hub correction as the model): what a perfect 'this is a breast cancer' input gives.
+    ---
+    Input:
+    - model (type:ImprovedPatientToDrugModel): Fitted model
+    - ref_drugs (type:numpy.ndarray): Positions of the reference drugs
+    - node (type:str): Name of the disease node
+    ---
+    Output:
+    - rank(type:float): Median rank (NaN if the node is absent)
+    """
+    try:
+        h = unit(model.kg.embed([find_disease(model.kg, node)]))
+    except ValueError:
+        return np.nan
+    S, _ = score_drugs(model.kg, h, model.rel)
+    if getattr(model, "drug_correct", "none") == "null_z":
+        S = (S - model.drug_mean_) / model.drug_std_
+    return float(np.median(rank_matrix(S)[0, ref_drugs]))
+
+
+def vote_comparison(model, X, labels, drg_t, ref_drugs, ns=(10, 50), seed: int = 0, top: int = 20,
+                    with_linear: bool = True):
+    """
+    Pseudo-disease vs disease vote, real signatures vs null controls: rank of the breast drugs,
+    drug specificity (AUROC anti-HER2 / hormono), PAM50 subtype found back from the drug scores
+    and similarity of the drug lists between patients.
+    ---
+    Input:
+    - model (type:ImprovedPatientToDrugModel): Fitted model with drug_method='pseudo'
+    - X (type:numpy.ndarray): Expression matrix (patients x genes)
+    - labels (type:numpy.ndarray): Subtype of every patient
+    - drg_t (type:list): Output of drug_targets
+    - ref_drugs (type:numpy.ndarray): Positions of the reference (breast) drugs
+    - ns (type:list): Numbers of voting diseases tested with the rank vote
+    - seed (type:int): Random seed of the controls (0 = same controls as the other experiments)
+    - top (type:int): Size of the top-N drug lists
+    - with_linear (type:bool): Also the linear vote (ablation)
+    ---
+    Output:
+    - summary(type:pandas.DataFrame): method, kind, n_vote, condition, median_rank, recall@k, list_similarity, bacc_drugs
+    - spec(type:pandas.DataFrame): Output of specificity_metrics with 'config' (= method), 'kind' and 'n_vote' columns
+    """
+    preds = {c: model.predict(X, seeds=s) for c, s in null_conditions(model, X, seed).items()}
+    rows, specs = [], []
+    for method, (kind, n_vote, Ms) in vote_method_scores(model, preds, ns, with_linear).items():
+        for cond, M in Ms.items():
+            rows.append({"method": method, "kind": kind, "n_vote": n_vote, "condition": cond,
+                         **drug_ranks(M, ref_drugs),
+                         "list_similarity": list_similarity(M, top), "bacc_drugs": stage_accuracy(M, labels)})
+        sp = specificity_metrics(model, X, labels, [], drg_t, np.array([], dtype=int), seed=seed,
+                                 preds={c: {"disease_scores": preds[c]["disease_scores"], "drug_scores": M}
+                                        for c, M in Ms.items()})
+        specs.append(sp.assign(config=method, kind=kind, n_vote=n_vote))
+        print(f"=== {method} : métriques faites", flush=True)
+    return pd.DataFrame(rows), pd.concat(specs, ignore_index=True)
+
+
+###########################################################################################################
+#------------ 15. Which PageRank? (degree correction x restart probability x small diseases) --------------------#
+###########################################################################################################
+# The vote showed that the decoder ranks the breast drugs well from the REAL 'breast cancer' node,
+# but badly from the diseases chosen by the PageRank: the problem is upstream, in the disease scores.
+# Suspect: 'stationary' divides the score by the degree, so a disease with 1-2 genes that touches one
+# signature gene gets a huge score. Settings tested:
+#     correction       'stationary' (/ degree, current), 'stationary_sqrt' (/ sqrt(degree)),
+#                      'null_z' (z-score against degree-matched random signatures)
+#     alpha            restart probability (0.15 = long walks through the hubs, 0.5 = stays local)
+#     min_disease_genes diseases linked to fewer genes never ranked first
+# The correction and min_disease_genes are applied AFTER the diffusion: ONE PageRank per alpha and
+# condition, every correction is replayed on it (identical to the model, checked in the tests).
+# Choice (sub-goal 1 only, never on the drugs, always against the controls):
+#     score = (hit@10 real - best control) + mean over the subtype targets of (AUROC real - max(best control, 0.5))
+# A control below 0.5 is not 'good news' for the real signature: it is counted as 0.5 (no specificity).
+DEGREE_CORRECTIONS = {"stationary": ("stationary", 1.0), "stationary_sqrt": ("stationary", 0.5),
+                      "null_z": ("null_z", 1.0)}
+
+
+def ppr_setting_name(correction: str, alpha: float, min_genes: int) -> str:
+    """
+    Short readable name of a PageRank setting.
+    ---
+    Input:
+    - correction (type:str): Key of DEGREE_CORRECTIONS
+    - alpha (type:float): Restart probability
+    - min_genes (type:int): min_disease_genes
+    ---
+    Output:
+    - name(type:str): e.g. 'null_z, α=0.5, ≥3 gènes'
+    """
+    return f"{correction}, α={alpha:g}" + (f", ≥{min_genes} gènes" if min_genes > 0 else "")
+
+
+def ppr_model_kwargs(correction: str, alpha: float, min_genes: int) -> dict:
+    """
+    Model settings (ImprovedPatientToDrugModel) of a PageRank setting.
+    ---
+    Input:
+    - correction (type:str): Key of DEGREE_CORRECTIONS
+    - alpha (type:float): Restart probability
+    - min_genes (type:int): min_disease_genes
+    ---
+    Output:
+    - kw(type:dict): degree_correct, degree_power, alpha, min_disease_genes
+    """
+    mode, power = DEGREE_CORRECTIONS[correction]
+    return {"degree_correct": mode, "degree_power": power, "alpha": alpha, "min_disease_genes": min_genes}
+
+
+def degree_null_stats(model, X, alpha: float):
+    """
+    Mean / std of every raw disease score for degree-matched null signatures: model._fit_null with
+    another restart probability (same patients, same genes, same weights, same seed).
+    ---
+    Input:
+    - model (type:PatientToDrugModel): Fitted model
+    - X (type:numpy.ndarray): Expression matrix (patients x genes)
+    - alpha (type:float): Restart probability
+    ---
+    Output:
+    - mean(type:numpy.ndarray), std(type:numpy.ndarray): One value per disease
+    """
+    rng = np.random.default_rng(model.seed)
+    real = model.seeds(X)
+    pick = rng.choice(len(real), min(model.n_null, len(real)), replace=False)
+    pool = model.col_nodes[model.extractor.keep_]
+    gdeg = model.graph.degree[model.graph.local_of[pool]]
+    null = make_null_seeds("degree_matched", [real[i] for i in pick], pool, gdeg, seed=model.seed)
+    w = model.seed_weights(X)
+    raw = personalized_pagerank(model.graph, null, alpha, degree_correct="none",
+                                seed_weights=None if w is None else [w[i] for i in pick])
+    return raw.mean(axis=0), raw.std(axis=0) + 1e-12
+
+
+def corrected_scores(raw: np.ndarray, graph, correction: str, null_stats=None, min_genes: int = 0) -> np.ndarray:
+    """
+    Disease scores of a setting from the raw PageRank scores (same formulas as the model).
+    ---
+    Input:
+    - raw (type:numpy.ndarray): Raw PageRank scores (patients x diseases), degree_correct='none'
+    - graph (type:PPRGraph): Diffusion graph
+    - correction (type:str): Key of DEGREE_CORRECTIONS
+    - null_stats (type:tuple or None): Output of degree_null_stats (for 'null_z')
+    - min_genes (type:int): Diseases with fewer genes set to the row minimum
+    ---
+    Output:
+    - D(type:numpy.ndarray): Corrected disease scores
+    """
+    mode, power = DEGREE_CORRECTIONS[correction]
+    if mode == "stationary":
+        stationary = graph.degree[graph.disease_local] / graph.degree.sum()
+        D = raw / np.maximum(stationary, 1e-12)[None, :] ** power
+    else:
+        D = (raw - null_stats[0]) / null_stats[1]
+    ok = graph.degree[graph.disease_local] >= min_genes
+    return D if ok.all() else np.where(ok[None, :], D, D.min(axis=1, keepdims=True))
+
+
+def pagerank_grid(model, X, labels, tgt, dis_t, ref_drugs=None, alphas=(0.15, 0.5),
+                  corrections=tuple(DEGREE_CORRECTIONS), min_genes=(0, 3), n_vote: int = 10, seed: int = 0):
+    """
+    Every PageRank setting, real signatures vs null controls: sub-goal 1 (breast disease in the top 10,
+    rank of the first breast disease, AUROC per subtype target), size of the top diseases, degree bias,
+    and (information only) rank of the breast drugs with the rank vote.
+    ---
+    Input:
+    - model (type:ImprovedPatientToDrugModel): Fitted model (signature, weights and drug null are reused)
+    - X (type:numpy.ndarray): Expression matrix (patients x genes)
+    - labels (type:numpy.ndarray): Subtype of every patient
+    - tgt (type:numpy.ndarray): Positions of the 'breast' diseases
+    - dis_t (type:list): Output of disease_targets
+    - ref_drugs (type:numpy.ndarray or None): Positions of the breast drugs (None = no vote column)
+    - alphas (type:tuple): Restart probabilities
+    - corrections (type:tuple): Keys of DEGREE_CORRECTIONS
+    - min_genes (type:tuple): Values of min_disease_genes
+    - n_vote (type:int): Number of voting diseases for the drug column
+    - seed (type:int): Random seed of the controls (0 = same controls as the other experiments)
+    ---
+    Output:
+    - res(type:pandas.DataFrame): One row per setting and condition
+    - spec(type:pandas.DataFrame): Output of specificity_metrics with a 'config' column
+    """
+    g = model.graph
+    n_genes = g.degree[g.disease_local]
+    conditions = null_conditions(model, X, seed)
+    w = model.seed_weights(X)
+    null_z = getattr(model, "drug_correct", "none") == "null_z"
+    rows, specs = [], []
+    for alpha in alphas:
+        raws = {c: personalized_pagerank(g, s, alpha, degree_correct="none", seed_weights=w)
+                for c, s in conditions.items()}
+        stats = degree_null_stats(model, X, alpha) if "null_z" in corrections else None
+        print(f"  PageRank α={alpha:g} : fait", flush=True)
+        for corr, mg in product(corrections, min_genes):
+            name = ppr_setting_name(corr, alpha, mg)
+            preds = {}
+            for c, raw in raws.items():
+                D = corrected_scores(raw, g, corr, stats, mg)
+                top = top_k_indices(D, 10)
+                r = {"config": name, "correction": corr, "alpha": alpha, "min_disease_genes": mg, "condition": c,
+                     **hit_rate(D, tgt),
+                     "breast_rank_median": float(np.median(best_target_rank(D, tgt))) if len(tgt) else np.nan,
+                     "top10_genes_median": float(np.median(n_genes[top])),
+                     "degree_bias_rho": degree_bias(disease_frequency(D, np.arange(len(n_genes)), n_genes, 10))}
+                if ref_drugs is not None and len(ref_drugs):
+                    M = vote_drug_scores(model.kg, g, D, model.rel, model.drug_mean_ if null_z else None,
+                                         model.drug_std_ if null_z else None, n=n_vote)[0]
+                    r["vote_median_rank"] = drug_ranks(M, ref_drugs)["median_rank"]
+                rows.append(r)
+                preds[c] = {"disease_scores": D, "drug_scores": None}
+            sp = specificity_metrics(model, X, labels, dis_t, [], np.array([], dtype=int), seed=seed, preds=preds)
+            specs.append(sp.assign(config=name))
+            print(f"    {name:<32} fait", flush=True)
+    return pd.DataFrame(rows), pd.concat(specs, ignore_index=True)
+
+
+def real_top_diseases(model, X, n: int = 10) -> np.ndarray:
+    """
+    Top-n disease positions of the real patients for a fitted model.
+    ---
+    Input:
+    - model (type:PatientToDrugModel): Fitted model
+    - X (type:numpy.ndarray): Expression matrix (patients x genes)
+    - n (type:int): Size of the top lists
+    ---
+    Output:
+    - top(type:numpy.ndarray): Matrix (patients x n) of disease positions
+    """
+    return top_k_indices(model.disease_scores(model.seeds(X), model.seed_weights(X)), n)
+
+
+def pagerank_choice(res: pd.DataFrame, spec: pd.DataFrame) -> pd.DataFrame:
+    """
+    Rank the PageRank settings on sub-goal 1, always against the null controls:
+    score = (hit@10 real - best control) + mean over the targets of (AUROC real - max(best control, 0.5)).
+    A control below 0.5 is counted as 0.5: it must not make the real signature look better.
+    ---
+    Input:
+    - res (type:pandas.DataFrame): Output of pagerank_grid (res)
+    - spec (type:pandas.DataFrame): Output of pagerank_grid (spec)
+    ---
+    Output:
+    - choice(type:pandas.DataFrame): One row per setting, best first
+    """
+    rows = []
+    for name, d in res.groupby("config", sort=False):
+        d = d.set_index("condition")
+        au = spec[(spec.config == name) & spec["auroc"].notna()].pivot_table(index="target", columns="condition",
+                                                                             values="auroc")
+        gap_hit = float(d.loc["real", "hit@10"] - d.drop("real")["hit@10"].max())
+        ctrl = np.maximum(au.drop(columns="real").max(axis=1), 0.5)
+        gap_au = float((au["real"] - ctrl).mean()) if len(au) else 0.0
+        rows.append({"config": name, "correction": d.loc["real", "correction"], "alpha": d.loc["real", "alpha"],
+                     "min_disease_genes": int(d.loc["real", "min_disease_genes"]),
+                     "hit@10_real": float(d.loc["real", "hit@10"]), "gap_hit@10": gap_hit,
+                     "auroc_real": float(au["real"].mean()) if len(au) else np.nan, "gap_auroc": gap_au,
+                     "score": gap_hit + gap_au, "top10_genes_median": float(d.loc["real", "top10_genes_median"]),
+                     **({"vote_median_rank": float(d.loc["real", "vote_median_rank"])}
+                        if "vote_median_rank" in d else {})})
+    return pd.DataFrame(rows).sort_values("score", ascending=False).reset_index(drop=True)
+
+
+def top_disease_table(tops: dict, names, n_genes, configs, n: int = 15) -> pd.DataFrame:
+    """
+    Diseases that come back most often in the top 10 of the real patients, for a few settings.
+    ---
+    Input:
+    - tops (type:dict): Setting name -> output of real_top_diseases
+    - names (type:numpy.ndarray): Name of every disease (columns of the disease scores)
+    - n_genes (type:numpy.ndarray): Number of genes of every disease in the diffusion graph
+    - configs (type:list): Settings to describe
+    - n (type:int): Diseases per setting
+    ---
+    Output:
+    - table(type:pandas.DataFrame): config, disease, pct_patients, n_genes, is_breast
+    """
+    rows = []
+    for cfg in configs:
+        top = tops[cfg]
+        counts = np.bincount(top.ravel(), minlength=len(names))
+        for j in np.argsort(-counts)[:n]:
+            rows.append({"config": cfg, "disease": str(names[j]), "pct_patients": 100 * counts[j] / len(top),
+                         "n_genes": int(n_genes[j]), "is_breast": "breast" in str(names[j]).lower()})
+    return pd.DataFrame(rows)
+
+
+###########################################################################################################
+#------------ 16. Three-step summary: PageRank fix, then disease vote --------------------#
+###########################################################################################################
+# One ablation, everything else held constant (PCA shrinked profile, healthy tissue, signed z weights,
+# drug null_z). Three steps, each adding ONE change to the previous one:
+#     1. original              PageRank 'stationary', alpha 0.15, no gene filter + pseudo-disease
+#     2. + PageRank corrige    PageRank 'null_z', alpha 0.5, diseases with >= 3 genes + pseudo-disease
+#     3. + vote des maladies   same PageRank, drug scores by the rank vote (NO pseudo-disease)
+# Steps 2 and 3 share the same disease scores, so the PageRank runs once for both: any difference
+# between them comes from the last step only, and any difference on the disease panels is zero by
+# construction (the vote cannot change what the PageRank found).
+IMPROVEMENT_STEPS = [
+    ("original", ("stationary", 0.15, 0), "pseudo"),
+    ("+ PageRank corrigé", ("null_z", 0.5, 3), "pseudo"),
+    ("+ vote des maladies", ("null_z", 0.5, 3), "vote"),
+]
+
+
+def improvement_steps(make_model, X, labels, tgt, ref_drugs, dis_t, drg_t, steps=None, vote_n: int = 200,
+                      seed: int = 0, top: int = 20):
+    """
+    Metrics of every step of the ablation, real signatures vs the two null controls.
+    ---
+    Input:
+    - make_model (type:callable): make_model(**ppr_kwargs) -> fitted model (pseudo-disease drugs)
+    - X (type:numpy.ndarray): Expression matrix (patients x genes)
+    - labels (type:numpy.ndarray): Subtype of every patient
+    - tgt (type:numpy.ndarray): Positions of the 'breast' diseases
+    - ref_drugs (type:numpy.ndarray): Positions of the breast cancer drugs
+    - dis_t (type:list): Output of disease_targets
+    - drg_t (type:list): Output of drug_targets
+    - steps (type:list or None): (name, PageRank settings, 'pseudo' or 'vote'); None = IMPROVEMENT_STEPS
+    - vote_n (type:int): Number of diseases that vote at the 'vote' step
+    - seed (type:int): Random seed of the controls (0 = same controls as the other experiments)
+    - top (type:int): Size of the top-N drug lists
+    ---
+    Output:
+    - summary(type:pandas.DataFrame): step, condition, hit@k, breast_rank_median, median_rank,
+      recall@k, list_similarity, bacc_drugs
+    - spec(type:pandas.DataFrame): Output of specificity_metrics with a 'config' column (= step)
+    """
+    steps = IMPROVEMENT_STEPS if steps is None else steps
+    rows, specs, cache = [], [], {}
+    for name, ppr, drug in steps:
+        if ppr not in cache:  # one PageRank per distinct setting, shared by the steps that reuse it
+            m = make_model(**ppr_model_kwargs(*ppr))
+            cache[ppr] = (m, {c: m.predict(X, seeds=s) for c, s in null_conditions(m, X, seed).items()})
+        model, preds = cache[ppr]
+        null_z = getattr(model, "drug_correct", "none") == "null_z"
+        Ms = {}
+        for c, p in preds.items():
+            Ms[c] = p["drug_scores"] if drug == "pseudo" else vote_drug_scores(
+                model.kg, model.graph, p["disease_scores"], model.rel,
+                model.drug_mean_ if null_z else None, model.drug_std_ if null_z else None, n=vote_n)[0]
+        for c, M in Ms.items():
+            D = preds[c]["disease_scores"]
+            rows.append({"step": name, "drug_method": drug, "condition": c, **hit_rate(D, tgt),
+                         "breast_rank_median": float(np.median(best_target_rank(D, tgt))) if len(tgt)
+                         else np.nan,
+                         **drug_ranks(M, ref_drugs), "list_similarity": list_similarity(M, top),
+                         "bacc_drugs": stage_accuracy(M, labels)})
+        sp = specificity_metrics(model, X, labels, dis_t, drg_t, tgt, seed=seed,
+                                 preds={c: {"disease_scores": preds[c]["disease_scores"], "drug_scores": M}
+                                        for c, M in Ms.items()})
+        specs.append(sp.assign(config=name, drug_method=drug))
+        print(f"=== {name} : fait", flush=True)
     return pd.DataFrame(rows), pd.concat(specs, ignore_index=True)

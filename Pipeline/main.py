@@ -14,6 +14,12 @@ Actions
     compare               before / after comparison, one improvement at a time
     signature-size        signature size (k = 10 ... 5000) vs raw expression
     decoder               diagnostic of the TxGNN decoder on real disease nodes
+    vote                  drug scores by a vote of the real diseases (no pseudo-disease) vs pseudo-disease,
+                          on the best model (PCA shrinked + healthy tissue + signed z weights + drug null_z)
+    pagerank              which PageRank (degree correction, restart probability, small diseases) on the best
+                          model, which diseases come out, then vote vs pseudo-disease with the 2 best settings
+    steps                 ONE figure for the report: original -> + corrected PageRank -> + disease vote,
+                          what every correction brings and what it does not bring
     none                  do nothing (default)
 
 The settings of every action are defined in ACTION_SETTINGS at the end of this file.
@@ -25,11 +31,14 @@ Examples
     python main.py run                          # original pipeline on the real data
     python main.py specificity                  # main question
     python main.py normal-ref                   # healthy tissue as reference (figures in ../figures/normal_ref)
+    python main.py vote                         # disease vote vs pseudo-disease (figures in ../figures/vote_indicated)
+    python main.py pagerank                     # best PageRank, then vote again (figures in ../figures/pagerank_indicated)
+    python main.py steps                        # figure de synthese (figures in ../figures/steps_indicated)
 
 Code organisation
     load_data.py   reading of the files (TxGNN graph, omics, normal tissue)
     clean_data.py  ids -> genes, patients x genes matrix, tumour / normal (load_inputs)
-    model.py       signature -> PageRank -> pseudo-disease -> decoder (+ improved version)
+    model.py       signature -> PageRank -> pseudo-disease -> decoder (+ improved version, + disease vote)
     analysis.py    metrics, null controls, evaluation, cross-validation, experiments
     plotting.py    all the figures
     tools.py       small computation helpers
@@ -37,6 +46,7 @@ Code organisation
 from __future__ import annotations
 
 import argparse
+from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -46,16 +56,17 @@ from sklearn.metrics import balanced_accuracy_score
 import analysis as an
 import plotting as pl
 from clean_data import load_inputs
-from load_data import DRUG, load_kg
+from load_data import DRUG, load_kg, restrict_drugs
 from model import (DEFAULT_PPR_RELATIONS, ImprovedPatientToDrugModel, PatientToDrugModel,
                    SignatureExtractor, build_ppr_graph, indication_vector)
+from signature_denoising import OverlapPatientToDrugModel
 
 ##########################################################
 #------------ Argparser new version hand made --------------------#
 ##########################################################
 #--------------------- Parse command line arguments ------------------#
 ACTIONS = ["run", "specificity", "normal-ref", "signature-diag", "bottleneck", "anchor", "compare",
-           "signature-size", "decoder", "none"]
+           "signature-size", "decoder", "vote", "pagerank", "steps", "none"]
 
 parser = argparse.ArgumentParser()
 parser.add_argument(
@@ -65,7 +76,7 @@ parser.add_argument(
     nargs="?",
     default="none",
     help="Action demanded: 'run', 'specificity', 'normal-ref', 'signature-diag', 'bottleneck', 'anchor', 'compare', "
-         "'signature-size', 'decoder', or 'none', for informations about each "
+         "'signature-size', 'decoder', 'vote', 'pagerank', 'steps', or 'none', for informations about each "
          "functions please refer to the README.md file in the root directory of the project."
 )
 args = parser.parse_args()
@@ -187,7 +198,8 @@ def cmd_run(args):
             return PatientToDrugModel(kg, graph, col_nodes, **common)
         return ImprovedPatientToDrugModel(kg, graph, col_nodes, sig_mode=args.sig_mode, alpha=args.alpha,
                                           X_ref=X_ref, min_disease_genes=args.min_disease_genes,
-                                          drug_correct=args.drug_correct, std_floor_q=args.std_floor_q, **common)
+                                          drug_correct=args.drug_correct, std_floor_q=args.std_floor_q,
+                                          drug_method=args.drug_method, **common)
 
     model = factory().fit(X)
     pred = model.predict(X)
@@ -757,6 +769,274 @@ def cmd_decoder(args):
 
 
 #############################
+#------------ vote / pagerank: best model (PCA shrinked + healthy tissue) --------------------#
+#############################
+def best_model_inputs(args) -> dict:
+    """
+    Data of the best model so far (healthy tissue reference, tumours only, drug pool), and the
+    targets of sub-goals 1 and 2. Shared by the 'vote' and 'pagerank' actions.
+    ---
+    Input:
+    - args (type:argparse.Namespace): Options (drug_pool, target, rel, ...); args.out gets '_indicated'
+    ---
+    Output:
+    - inp(type:dict): out, X, labels, kg, col_nodes, X_ref, graph, rel, drug_nodes, tgt, ref_drugs, dis_t, drg_t
+    """
+    args.out += "_indicated" if args.drug_pool == "indicated" else ""
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    args.zref, args.tumor_only = "normal", True
+    X, labels, _, kg, col_nodes, ref = load_inputs(args, cache_dir(args), with_ref=True)
+    if ref["X_ref"] is None:
+        raise SystemExit("No normal tissue: put normal_<omics>.pkl in the Data/ folder.")
+    graph = build_ppr_graph(kg, DEFAULT_PPR_RELATIONS)
+    rel = indication_vector(kg, args.rel)          # found on the whole graph, before the drug pool
+    kg = restrict_drugs(kg, args.drug_pool)
+    drug_nodes = kg.nodes_of_type(DRUG)
+    dis_names = kg.names(graph.disease_nodes)
+    tgt = an.target_diseases(dis_names, args.target)
+    ref_drugs = an.reference_drugs(kg, graph.disease_nodes, tgt, drug_nodes)
+    print(f"{len(tgt)} maladies cibles, {len(ref_drugs)} médicaments de référence ('{args.target}')")
+    print("Cibles de spécificité :")
+    return dict(out=out, X=X, labels=np.asarray(labels), kg=kg, col_nodes=col_nodes, X_ref=ref["X_ref"], graph=graph,
+                rel=rel, drug_nodes=drug_nodes, dis_names=dis_names, tgt=tgt, ref_drugs=ref_drugs,
+                dis_t=an.disease_targets(dis_names), drg_t=an.drug_targets(kg.names(drug_nodes)))
+
+
+def best_model(args, inp: dict, **ppr):
+    """
+    Fitted best model so far: PCA shrinked profile + healthy tissue + signed PageRank weighted by z +
+    drug null_z (= overlap_healthy.config(True, True, "z_signed", drug_correct="null_z")).
+    ---
+    Input:
+    - args (type:argparse.Namespace): Options (k, top_n, emb_mode, r, std_floor_q, seed_weight, drug_correct)
+    - inp (type:dict): Output of best_model_inputs
+    - **ppr (type:dict): PageRank settings (degree_correct, degree_power, alpha, min_disease_genes);
+      none = the settings used so far ('stationary', alpha 0.15, no gene filter)
+    ---
+    Output:
+    - model(type:OverlapPatientToDrugModel): Fitted model (drug_method='pseudo')
+    """
+    ppr = {"degree_correct": args.degree_correct, **ppr}
+    return OverlapPatientToDrugModel(inp["kg"], inp["graph"], inp["col_nodes"], k=args.k, top_n=args.top_n,
+                                     emb_mode=args.emb_mode, rel=inp["rel"], X_ref=inp["X_ref"], r=args.r,
+                                     sig_mode="abs", seed_weight=args.seed_weight, std_floor_q=args.std_floor_q,
+                                     drug_correct=args.drug_correct, **ppr).fit(inp["X"])
+
+
+def run_vote_comparison(args, inp: dict, model, name: str, title: str):
+    """
+    Pseudo-disease vs disease vote on one fitted model: CSV tables, printed summary and figure.
+    ---
+    Input:
+    - args (type:argparse.Namespace): Options (vote_ns, drug_pool, fig_dir, out)
+    - inp (type:dict): Output of best_model_inputs
+    - model (type:ImprovedPatientToDrugModel): Fitted model
+    - name (type:str): Prefix of the output files
+    - title (type:str): Description of the model (figure title)
+    ---
+    Output:
+    - None
+    """
+    out = inp["out"]
+    print("\nComparaison pseudo-maladie / vote :")
+    summary, spec = an.vote_comparison(model, inp["X"], inp["labels"], inp["drg_t"], inp["ref_drugs"], args.vote_ns)
+    summary.to_csv(out / f"{name}_summary.csv", index=False)
+    spec.to_csv(out / f"{name}_specificity.csv", index=False)
+    verdicts = an.specificity_verdicts(spec)
+    verdicts.to_csv(out / f"{name}_verdicts.csv", index=False)
+    ceiling = an.vote_ceiling_rank(model, inp["ref_drugs"])
+
+    pd.set_option("display.width", 220)
+    print("\nRésumé (réel / gènes au hasard / même degré) :")
+    print(summary.pivot_table(index="method", columns="condition", sort=False,
+                              values=["median_rank", "recall@50", "bacc_drugs", "list_similarity"]).round(3).to_string())
+    print(f"Plafond (vrai nœud '{an.CEILING_NODE}') : rang médian {ceiling:.0f} sur {len(inp['drug_nodes'])}")
+    print("\nVERDICT de spécificité (médicaments) :")
+    print(verdicts.to_string(index=False))
+    pool = "médicaments indiqués" if args.drug_pool == "indicated" else "tous les médicaments"
+    pl.fig_vote(summary, spec, len(inp["drug_nodes"]), len(set(inp["labels"])), ceiling,
+                fig_path(args, f"{name}.png"), f"Vote des maladies vs pseudo-maladie — {title} — {pool}",
+                ceiling_node=an.CEILING_NODE)
+
+
+def cmd_vote(args):
+    """
+    Drug scores without pseudo-disease: every top disease of the PageRank is decoded separately and
+    the diseases vote (model.py, section 4 ter), compared with the pseudo-disease on the best model,
+    with the PageRank used so far. One PageRank per condition, every method only changes the last step.
+    ---
+    Input:
+    - args (type:argparse.Namespace): Options of the 'vote' command
+    ---
+    Output:
+    - None
+    """
+    inp = best_model_inputs(args)
+    model = best_model(args, inp)
+    run_vote_comparison(args, inp, model, "vote_vs_pseudo", "PCA shrinked + tissu sain, z signé, null_z")
+
+
+def cached_tables(files: list, compute, force: bool = False, valid=lambda tables: True) -> list:
+    """
+    Read the CSV tables if they all exist and still match the settings (valid), else compute and save them.
+    ---
+    Input:
+    - files (type:list): CSV paths, one per table
+    - compute (type:callable): compute() -> tables (same order as files)
+    - force (type:bool): Recompute even if the files exist
+    - valid (type:callable): valid(tables) -> False if the files come from other settings
+    ---
+    Output:
+    - tables(type:list): pandas.DataFrame tables
+    """
+    if not force and all(f.exists() for f in files):
+        tables = [pd.read_csv(f) for f in files]
+        if valid(tables):
+            print(f"  lu depuis {[f.name for f in files]} (force=True pour recalculer)")
+            return tables
+        print("  fichiers existants obtenus avec d'autres réglages : recalcul")
+    tables = list(compute())
+    for t, f in zip(tables, files):
+        t.to_csv(f, index=False)
+    return tables
+
+
+def cmd_pagerank(args):
+    """
+    Which PageRank? On the best model: (1) grid of PageRank settings (degree correction x restart
+    probability x small diseases) against the null controls, chosen on sub-goal 1 only;
+    (2) which diseases come out of the PageRank, current vs best settings;
+    (3) pseudo-disease vs rank vote for the n_candidates best settings and several numbers of
+    voting diseases. Three figures. The tables are read from the CSV files when they exist.
+    ---
+    Input:
+    - args (type:argparse.Namespace): Options of the 'pagerank' command
+    ---
+    Output:
+    - None
+    """
+    inp = best_model_inputs(args)
+    out, g, X = inp["out"], inp["graph"], inp["X"]
+    current = an.ppr_setting_name(*args.current)
+    model = best_model(args, inp, **an.ppr_model_kwargs(*args.current))
+
+    print("\n1. Grille de réglages du PageRank (un PageRank par α, corrections rejouées dessus) :")
+    expected = {an.ppr_setting_name(c, a, m) for c, a, m in product(args.corrections, args.alphas, args.min_genes)}
+    res, spec = cached_tables(
+        [out / "pagerank_grid.csv", out / "pagerank_grid_specificity.csv"],
+        lambda: an.pagerank_grid(model, X, inp["labels"], inp["tgt"], inp["dis_t"], inp["ref_drugs"],
+                                 alphas=tuple(args.alphas), corrections=tuple(args.corrections),
+                                 min_genes=tuple(args.min_genes), n_vote=args.top_n),
+        args.force, valid=lambda t: set(t[0]["config"]) == expected)
+    choice = an.pagerank_choice(res, spec)
+    choice.to_csv(out / "pagerank_choice.csv", index=False)
+    an.specificity_verdicts(spec).to_csv(out / "pagerank_grid_verdicts.csv", index=False)
+    pd.set_option("display.width", 250)
+    pd.set_option("display.max_columns", 30)
+    print("\nRéglages classés (score = écart au meilleur contrôle, contrôles comptés au moins à 0.5) :")
+    print(choice.round(3).to_string(index=False))
+    cands = choice.head(args.n_candidates)
+    names = list(cands["config"])
+    print(f"\n-> meilleurs réglages : {names}   (actuel : {current})")
+
+    print("\nFigures :")
+    pl.fig_pagerank_grid(res, spec, choice, current, len(inp["drug_nodes"]), len(inp["dis_names"]),
+                         fig_path(args, "pagerank_1_grille.png"))
+
+    models = {n: best_model(args, inp, **an.ppr_model_kwargs(r["correction"], float(r["alpha"]),
+                                                              int(r["min_disease_genes"])))
+              for n, (_, r) in zip(names, cands.iterrows())}
+    print("\n2. Maladies qui sortent du PageRank (patientes réelles) :")
+    tops = {current: an.real_top_diseases(model, X), **{n: an.real_top_diseases(m, X) for n, m in models.items()}}
+    table = an.top_disease_table(tops, inp["dis_names"], g.degree[g.disease_local], list(dict.fromkeys(tops)),
+                                 n=args.n_show)
+    table.to_csv(out / "pagerank_top_diseases.csv", index=False)
+    print(table.round(1).to_string(index=False))
+    titles = {current: f"actuel : {current}", **{n: f"n°{i + 1} : {n}" for i, n in enumerate(names)}}
+    pl.fig_top_diseases(table, fig_path(args, "pagerank_2_maladies.png"), titles=titles)
+
+    print(f"\n3. Pseudo-maladie vs vote ({args.vote_ns} maladies) pour les réglages {names} :")
+
+    def compute_vote():
+        """Vote comparison of every candidate setting."""
+        sums, specs = [], []
+        for n, m in models.items():
+            print(f"\n=== PageRank {n}")
+            su, sp = an.vote_comparison(m, X, inp["labels"], inp["drg_t"], inp["ref_drugs"], args.vote_ns,
+                                        with_linear=False)
+            sums.append(su.assign(pagerank=n))
+            specs.append(sp.assign(pagerank=n))
+        return pd.concat(sums, ignore_index=True), pd.concat(specs, ignore_index=True)
+
+    def vote_ok(t):
+        """Cached vote tables computed with the same settings and numbers of voting diseases."""
+        su = t[0]
+        return ("pagerank" in su and set(su["pagerank"]) == set(names)
+                and set(su.loc[su.kind == "rrf", "n_vote"]) == set(args.vote_ns))
+
+    summary, vspec = cached_tables([out / "pagerank_3_vote_summary.csv", out / "pagerank_3_vote_specificity.csv"],
+                                   compute_vote, args.force, valid=vote_ok)
+    verdicts = an.specificity_verdicts(vspec.assign(config=vspec["pagerank"] + " | " + vspec["config"]))
+    verdicts.to_csv(out / "pagerank_3_vote_verdicts.csv", index=False)
+    ceiling = an.vote_ceiling_rank(model, inp["ref_drugs"])
+    print("\nRésumé (réel / gènes au hasard / même degré) :")
+    print(summary.pivot_table(index=["pagerank", "method"], columns="condition", sort=False,
+                              values=["median_rank", "bacc_drugs", "list_similarity"]).round(3).to_string())
+    print(f"Plafond (vrai nœud '{an.CEILING_NODE}') : rang médian {ceiling:.0f} sur {len(inp['drug_nodes'])}")
+    print("\nVERDICT de spécificité (médicaments) :")
+    print(verdicts.to_string(index=False))
+    pool = "médicaments indiqués" if args.drug_pool == "indicated" else "tous les médicaments"
+    pl.fig_vote_n(summary, vspec, len(inp["drug_nodes"]), len(set(inp["labels"])), ceiling,
+                  fig_path(args, "pagerank_3_vote.png"),
+                  f"Vote des maladies selon le PageRank — PCA shrinked + tissu sain, z signé, null_z — {pool}",
+                  ceiling_node=an.CEILING_NODE)
+
+
+def cmd_steps(args):
+    """
+    Ablation en trois etapes sur le meilleur modele (PCA shrinked + tissu sain + z signe + null_z) :
+    original, puis PageRank corrige, puis vote des maladies. Une seule figure, pensee pour le rapport :
+    elle montre ce que chaque correction apporte, et sur quoi elle n'apporte rien.
+    ---
+    Input:
+    - args (type:argparse.Namespace): Options of the 'steps' command
+    ---
+    Output:
+    - None
+    """
+    inp = best_model_inputs(args)
+    out = inp["out"]
+    steps = [(n, tuple(p), d) for n, p, d in args.steps]
+    names = [n for n, _, _ in steps]
+
+    print(f"\nAblation en {len(steps)} etapes (vote sur {args.vote_n} maladies) :")
+    summary, spec = cached_tables(
+        [out / "steps_summary.csv", out / "steps_specificity.csv"],
+        lambda: an.improvement_steps(lambda **kw: best_model(args, inp, **kw), inp["X"], inp["labels"],
+                                     inp["tgt"], inp["ref_drugs"], inp["dis_t"], inp["drg_t"],
+                                     steps=steps, vote_n=args.vote_n),
+        args.force, valid=lambda t: list(dict.fromkeys(t[0]["step"])) == names)
+    verdicts = an.specificity_verdicts(spec)
+    verdicts.to_csv(out / "steps_verdicts.csv", index=False)
+    ceiling = an.vote_ceiling_rank(best_model(args, inp, **an.ppr_model_kwargs(*steps[-1][1])),
+                                   inp["ref_drugs"])
+
+    pd.set_option("display.width", 240)
+    pd.set_option("display.max_columns", 30)
+    cols = ["hit@10", "breast_rank_median", "median_rank", "list_similarity", "bacc_drugs"]
+    print("\nResume (reel / genes au hasard / memes degres) :")
+    print(summary.pivot_table(index="step", columns="condition", values=cols, sort=False).round(3).to_string())
+    print(f"Plafond (vrai noeud '{an.CEILING_NODE}') : rang median {ceiling:.0f} sur {len(inp['drug_nodes'])}")
+    print("\nVERDICT de specificite :")
+    print(verdicts.to_string(index=False))
+    print("\nFigure :")
+    pl.fig_steps(summary, spec, names, len(inp["drug_nodes"]), len(inp["dis_names"]), args.vote_n,
+                 fig_path(args, "steps.png"), ceiling=ceiling, ceiling_node=an.CEILING_NODE,
+                 conclusion=args.conclusion)
+
+
+#############################
 #------------ Settings of every action --------------------#
 #############################
 # Shared data settings (formerly add_data_args)
@@ -764,6 +1044,18 @@ DATA_SETTINGS = dict(data_dir="../Data", omics=["transcriptomics"], mapping_csv=
                      fig_dir="../figures")
 # Shared model settings (formerly add_model_args)
 MODEL_SETTINGS = dict(k=100, top_n=10, degree_correct="stationary", rel="auto", target="breast")
+
+# Best model so far (overlap_healthy.config(True, True, "z_signed", drug_correct="null_z")), 'vote' and 'pagerank'
+BEST_MODEL_SETTINGS = dict(
+    emb_mode="mix",                     # pseudo-disease of the 'before' bars
+    drug_pool="indicated",              # "all" drugs or only those with a known indication
+    r=93,                               # PCA directions of the shrinked profile (all out of the bulk)
+    std_floor_q=0.1,
+    seed_weight="z_signed",             # signed PageRank weighted by z
+    drug_correct="null_z",              # hub drugs corrected (per disease, before the vote)
+    vote_ns=[10, 50],                   # numbers of voting diseases tested (rank vote)
+    align_normals=True,
+)
 
 ACTION_SETTINGS = {
     "run": dict(
@@ -782,6 +1074,7 @@ ACTION_SETTINGS = {
         min_disease_genes=0,      # ignore the diseases linked to < n genes
         drug_correct="none",      # "none" or "null_z"
         std_floor_q=0.0,          # floor of the reference std (quantile; 0.1 advised with the normal tissue)
+        drug_method="pseudo",     # "pseudo" (decoder on the pseudo-disease) or "vote" (vote of the top diseases)
         improved=False,           # turn on every improvement (see analysis.IMPROVED)
     ),
     "specificity": dict(
@@ -851,6 +1144,35 @@ ACTION_SETTINGS = {
         n_random=200,
         out="../results/decoder",
     ),
+    "vote": dict(
+        **DATA_SETTINGS, **MODEL_SETTINGS,
+        out="../results/vote",              # '_indicated' added when drug_pool = 'indicated'
+        **BEST_MODEL_SETTINGS,
+    ),
+    "pagerank": dict(
+        **DATA_SETTINGS, **MODEL_SETTINGS,
+        out="../results/pagerank",          # '_indicated' added when drug_pool = 'indicated'
+        **{**BEST_MODEL_SETTINGS, "vote_ns": [10, 50, 100, 200]},  # numbers of voting diseases tested
+        current=("stationary", 0.15, 0),    # PageRank used so far: (correction, alpha, min_disease_genes)
+        corrections=["stationary", "stationary_sqrt", "null_z"],  # see analysis.DEGREE_CORRECTIONS
+        alphas=[0.15, 0.5],                 # restart probability (0.5 = stays close to the signature)
+        min_genes=[0, 3],                   # min_disease_genes
+        n_show=15,                          # diseases shown per setting (figure 2)
+        n_candidates=2,                     # best settings retested with the vote (figure 3)
+        force=False,                        # True: recompute even if the CSV tables exist
+    ),
+    "steps": dict(
+        **DATA_SETTINGS, **MODEL_SETTINGS,
+        out="../results/steps",             # '_indicated' added when drug_pool = 'indicated'
+        **{**BEST_MODEL_SETTINGS, "vote_ns": None},
+        # (name, PageRank settings, drug step): each line adds ONE change to the previous one
+        steps=[("original", ("stationary", 0.15, 0), "pseudo"),
+               ("+ PageRank corrigé", ("null_z", 0.5, 3), "pseudo"),
+               ("+ vote des maladies", ("null_z", 0.5, 3), "vote")],
+        vote_n=200,                         # voting diseases at the last step (best of the pagerank run)
+        conclusion=None,                    # first line of the figure title (None = default sentence)
+        force=False,
+    ),
 }
 
 ACTION_FUNCTIONS = {
@@ -863,6 +1185,9 @@ ACTION_FUNCTIONS = {
     "compare": cmd_compare,
     "signature-size": cmd_signature_size,
     "decoder": cmd_decoder,
+    "vote": cmd_vote,
+    "pagerank": cmd_pagerank,
+    "steps": cmd_steps,
 }
 
 

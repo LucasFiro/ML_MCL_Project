@@ -14,6 +14,10 @@ optional settings; with its default values it behaves exactly like the original.
 Anchored variant (optional, anchor != 'none'): instead of using the pseudo-disease directly,
 start from a REAL disease node (e.g. 'breast cancer') and move it with the patient's deviation:
     h_patient = unit(h_anchor) + lam * (pseudo - cohort_mean) / mean_deviation_norm
+
+Disease vote (optional, ImprovedPatientToDrugModel(drug_method='vote')): NO pseudo-disease.
+Every top disease of the PageRank is decoded SEPARATELY, ranks the drugs, and the rankings are
+combined (reciprocal rank fusion). See section 4 ter for why the vote must be on ranks.
 """
 from __future__ import annotations
 
@@ -25,7 +29,7 @@ from scipy import sparse
 from sklearn.metrics import roc_auc_score
 
 from load_data import DISEASE, DRUG, KnowledgeGraph
-from tools import top_k_indices, unit, zscore
+from tools import rank_matrix, top_k_indices, unit, zscore
 
 # ⚠️ Check with: kg.edges["relation"].unique()
 # Diffusion only through gene-gene and gene-disease edges: drug-disease edges
@@ -301,6 +305,113 @@ def score_drugs(kg: KnowledgeGraph, pseudo: np.ndarray, rel: np.ndarray | None =
     return pseudo @ (D * r).T, drug_nodes
 
 
+#######################################################################################
+#------------ 4 ter. Disease vote: drug scores WITHOUT pseudo-disease --------------------#
+#######################################################################################
+# Pseudo-disease: top diseases -> ONE averaged embedding (+ mean of the gene embeddings) -> decoder.
+# Vote: decoder on EVERY top disease separately -> each disease ranks the drugs -> weighted vote.
+# Why ranks and not a weighted sum of the decoder scores? DistMult is LINEAR in h_disease:
+#     sum_d w_d * score(drug, d) = score(drug, sum_d w_d * h_d)
+# so a weighted sum of scores IS the decoder on the weighted mean embedding, i.e. the pseudo-disease
+# (emb_mode='diseases'): nothing would change. The vote must be NON-LINEAR to keep the diseases
+# apart. Reciprocal rank fusion: vote of disease d for a drug = 1 / (rrf_k + rank of the drug for d),
+# so a drug ranked first by ONE disease keeps a strong vote instead of being diluted.
+# Hub drugs: before ranking, the scores of every disease are z-scored per drug against random real
+# diseases (drug_correct='null_z', same drug_mean_ / drug_std_): a drug ranks high for a disease
+# only if it is MORE indicated for it than for any disease.
+VOTE_AGGS = ("rrf", "percentile", "linear")
+DISEASE_WEIGHTS = ("score", "rank", "uniform")
+
+
+def disease_weights(top_scores: np.ndarray, mode: str = "score") -> np.ndarray:
+    """
+    Weight of every disease of the top list of every patient (each row sums to 1).
+    ---
+    Input:
+    - top_scores (type:numpy.ndarray): Scores of the top-n diseases, sorted (patients x n)
+    - mode (type:str): 'score' (positive part of the PageRank score, as the pseudo-disease),
+      'rank' (1 / position in the list) or 'uniform'
+    ---
+    Output:
+    - w(type:numpy.ndarray): Weights (patients x n)
+    """
+    assert mode in DISEASE_WEIGHTS, f"weight must be in {DISEASE_WEIGHTS}"
+    if mode == "score":
+        w = np.maximum(top_scores, 0) + 1e-12
+    elif mode == "rank":
+        w = np.tile(1.0 / np.arange(1, top_scores.shape[1] + 1), (len(top_scores), 1))
+    else:
+        w = np.ones_like(top_scores, dtype=float)
+    return (w / w.sum(axis=1, keepdims=True)).astype(np.float32)
+
+
+def drug_votes(S: np.ndarray, agg: str = "rrf", rrf_k: float = 60.0) -> np.ndarray:
+    """
+    Turn the drug scores of ONE disease per row into its vote for every drug.
+    ---
+    Input:
+    - S (type:numpy.ndarray): Decoder scores (diseases x drugs), already corrected for hub drugs
+    - agg (type:str): 'rrf' (1 / (rrf_k + rank)), 'percentile' (1 = best, 0 = worst) or
+      'linear' (S itself: ablation, ~ pseudo-disease with emb_mode 'diseases')
+    - rrf_k (type:float): Smoothing of the reciprocal rank fusion (larger = flatter vote)
+    ---
+    Output:
+    - V(type:numpy.ndarray): Votes (diseases x drugs)
+    """
+    assert agg in VOTE_AGGS, f"agg must be in {VOTE_AGGS}"
+    if agg == "linear":
+        return S.astype(np.float32)
+    R = rank_matrix(S)  # 1 = best drug of this disease
+    if agg == "rrf":
+        return (1.0 / (rrf_k + R)).astype(np.float32)
+    return (1.0 - (R - 1) / max(S.shape[1] - 1, 1)).astype(np.float32)
+
+
+def vote_drug_scores(kg: KnowledgeGraph, graph: PPRGraph, disease_scores: np.ndarray, rel: np.ndarray | None = None,
+                     drug_mean: np.ndarray | None = None, drug_std: np.ndarray | None = None, n: int = 10,
+                     agg: str = "rrf", weight: str = "score", rrf_k: float = 60.0, batch: int = 64):
+    """
+    Drug scores of every patient = weighted vote of her top-n diseases, each one decoded separately.
+    Patients are processed by batches: only the diseases present in the batch are decoded
+    (never a full diseases x drugs matrix in memory).
+    ---
+    Input:
+    - kg (type:KnowledgeGraph): Knowledge graph
+    - graph (type:PPRGraph): Diffusion graph (columns of disease_scores = graph.disease_nodes)
+    - disease_scores (type:numpy.ndarray): PageRank disease scores (patients x diseases)
+    - rel (type:numpy.ndarray or None): 'indication' relation vector of the decoder
+    - drug_mean, drug_std (type:numpy.ndarray or None): Per-drug statistics over random diseases
+      (drug_correct='null_z'); None = no hub correction
+    - n (type:int): Number of diseases that vote
+    - agg (type:str): See drug_votes
+    - weight (type:str): See disease_weights
+    - rrf_k (type:float): See drug_votes
+    - batch (type:int): Patients processed together
+    ---
+    Output:
+    - scores(type:numpy.ndarray): Matrix (patients x drugs)
+    - drug_nodes(type:numpy.ndarray): Global indices of the drugs (columns)
+    """
+    drug_nodes = kg.nodes_of_type(DRUG)
+    D = kg.embed(drug_nodes)
+    DR = (D * (np.ones(D.shape[1], dtype=np.float32) if rel is None else rel)).T  # decoder, as score_drugs
+    emb_dis = unit(kg.embed(graph.disease_nodes)).astype(np.float32)  # unit norm, as the drug null
+    top = top_k_indices(disease_scores, n)
+    w = disease_weights(np.take_along_axis(disease_scores, top, axis=1), weight)
+    out = np.zeros((len(disease_scores), len(drug_nodes)), dtype=np.float32)
+    for s in range(0, len(top), batch):
+        t, ws = top[s:s + batch], w[s:s + batch]
+        uniq, inv = np.unique(t.ravel(), return_inverse=True)
+        S = emb_dis[uniq] @ DR                                    # (diseases of the batch, drugs)
+        if drug_mean is not None:
+            S = (S - drug_mean) / drug_std
+        V = drug_votes(S, agg, rrf_k)
+        rows = np.repeat(np.arange(len(t)), t.shape[1])
+        W = sparse.csr_matrix((ws.ravel(), (rows, inv.ravel())), shape=(len(t), len(uniq)))
+        out[s:s + len(t)] = W @ V
+    return out, drug_nodes
+
+
 ############################################################################################
 #------------ 4 bis. 'indication' relation vector in the TxGNN weights --------------------#
 ############################################################################################
@@ -498,7 +609,7 @@ class PatientToDrugModel:
                  degree_correct: bool | str = True, emb_mode: str = "mix", rel: np.ndarray | None = None,
                  n_null: int = 200, seed: int = 0, anchor: str = "none", lam: float = 0.5,
                  anchor_node: str = BREAST_NODE, subtype_nodes: dict | None = None, min_expr: float = 0.0,
-                 seed_weight: str = "uniform", mix_beta: float = 0.5):
+                 seed_weight: str = "uniform", mix_beta: float = 0.5, degree_power: float = 1.0):
         """
         Store the settings of the pipeline.
         ---
@@ -524,6 +635,8 @@ class PatientToDrugModel:
           -1 under-expressed) or 'z_signed' (z with its sign)
         - mix_beta (type:float): emb_mode 'mix': weight of the signature genes in the pseudo-disease
           (1 - mix_beta = weight of the top diseases)
+        - degree_power (type:float): 'stationary' correction divides by stationary**degree_power
+          (1 = by the degree, original ; 0.5 = by its square root)
         ---
         Output:
         - None
@@ -540,6 +653,7 @@ class PatientToDrugModel:
         assert seed_weight in SEED_WEIGHTS, f"seed_weight must be one of {SEED_WEIGHTS}"
         self.seed_weight = seed_weight  # 'z': every start gene weighs its |z| in the PageRank
         self.mix_beta = mix_beta
+        self.degree_power = degree_power
 
     def fit(self, X: np.ndarray, X_ref: np.ndarray | None = None):
         """
@@ -644,7 +758,7 @@ class PatientToDrugModel:
             raw = personalized_pagerank(self.graph, seeds, self.alpha, degree_correct="none", seed_weights=weights)
             return (raw - self.null_mean_) / self.null_std_
         return personalized_pagerank(self.graph, seeds, self.alpha, degree_correct=self.degree_mode,
-                                     seed_weights=weights)
+                                     seed_weights=weights, degree_power=getattr(self, "degree_power", 1.0))
 
     def predict(self, X: np.ndarray, seeds: list | None = None, subtypes=None) -> dict:
         """
@@ -677,6 +791,7 @@ class PatientToDrugModel:
 #------------ Improved version: subclass, the original class is unchanged --------------------#
 ###############################################################################################
 DRUG_CORRECT_MODES = ("none", "null_z")
+DRUG_METHODS = ("pseudo", "vote")
 SEED_WEIGHTS = ("uniform", "z", "sign", "z_signed")
 
 
@@ -689,13 +804,16 @@ class ImprovedPatientToDrugModel(PatientToDrugModel):
     - min_disease_genes (type:int): Diseases linked to fewer genes can never be ranked first
     - drug_correct (type:str): 'null_z': drug scores z-scored against random real diseases
     - n_drug_null (type:int): Number of random diseases for drug_correct
+    - drug_method (type:str): 'pseudo' (decoder on the pseudo-disease, original) or 'vote' (section 4 ter)
     ---
     Output:
     - None
     """
 
     def __init__(self, *args, X_ref: np.ndarray | None = None, min_disease_genes: int = 0,
-                 drug_correct: str = "none", n_drug_null: int = 2000, std_floor_q: float = 0.0, **kwargs):
+                 drug_correct: str = "none", n_drug_null: int = 2000, std_floor_q: float = 0.0,
+                 drug_method: str = "pseudo", vote_n: int | None = None, vote_agg: str = "rrf",
+                 vote_weight: str = "score", rrf_k: float = 60.0, **kwargs):
         """
         Store the extra settings and pass the others to PatientToDrugModel.
         ---
@@ -706,6 +824,11 @@ class ImprovedPatientToDrugModel(PatientToDrugModel):
         - drug_correct (type:str): 'none' or 'null_z'
         - n_drug_null (type:int): Number of random diseases for drug_correct
         - std_floor_q (type:float): Floor of the reference std (quantile), see SignatureExtractor
+        - drug_method (type:str): 'pseudo' or 'vote'
+        - vote_n (type:int or None): Number of diseases that vote (None = top_n, as the pseudo-disease)
+        - vote_agg (type:str): 'rrf', 'percentile' or 'linear' (see drug_votes)
+        - vote_weight (type:str): 'score', 'rank' or 'uniform' (see disease_weights)
+        - rrf_k (type:float): Smoothing of the reciprocal rank fusion
         - **kwargs (type:dict): Keyword arguments of PatientToDrugModel
         ---
         Output:
@@ -713,9 +836,13 @@ class ImprovedPatientToDrugModel(PatientToDrugModel):
         """
         super().__init__(*args, **kwargs)
         assert drug_correct in DRUG_CORRECT_MODES, f"drug_correct must be in {DRUG_CORRECT_MODES}"
+        assert drug_method in DRUG_METHODS, f"drug_method must be in {DRUG_METHODS}"
+        assert vote_agg in VOTE_AGGS and vote_weight in DISEASE_WEIGHTS
         self.X_ref, self.min_disease_genes = X_ref, min_disease_genes
         self.drug_correct, self.n_drug_null = drug_correct, n_drug_null
         self.extractor.std_floor_q = std_floor_q
+        self.drug_method, self.vote_n = drug_method, (self.top_n if vote_n is None else vote_n)
+        self.vote_agg, self.vote_weight, self.rrf_k = vote_agg, vote_weight, rrf_k
 
     def fit(self, X: np.ndarray, X_ref: np.ndarray | None = None):
         # Before super().fit: _fit_null / _fit_center already call disease_scores (hence the mask)
@@ -774,6 +901,8 @@ class ImprovedPatientToDrugModel(PatientToDrugModel):
     def predict(self, X: np.ndarray, seeds: list | None = None, subtypes=None) -> dict:
         """
         Prediction of the original model, with the drug correction applied if requested.
+        drug_method='vote': drug scores = vote of the top diseases (the hub correction is then applied
+        per disease, BEFORE the vote). pred['pseudo'] is still returned (bottleneck), but not used.
         ---
         Input:
         - X (type:numpy.ndarray): Expression matrix (patients x genes)
@@ -784,6 +913,12 @@ class ImprovedPatientToDrugModel(PatientToDrugModel):
         - pred(type:dict): seeds, disease_scores, pseudo, drug_scores, drug_nodes
         """
         out = super().predict(X, seeds=seeds, subtypes=subtypes)
-        if self.drug_correct == "null_z":
+        null_z = self.drug_correct == "null_z"
+        if getattr(self, "drug_method", "pseudo") == "vote":
+            out["drug_scores"], out["drug_nodes"] = vote_drug_scores(
+                self.kg, self.graph, out["disease_scores"], self.rel,
+                self.drug_mean_ if null_z else None, self.drug_std_ if null_z else None,
+                n=self.vote_n, agg=self.vote_agg, weight=self.vote_weight, rrf_k=self.rrf_k)
+        elif null_z:
             out["drug_scores"] = (out["drug_scores"] - self.drug_mean_) / self.drug_std_
         return out
