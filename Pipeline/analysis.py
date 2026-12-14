@@ -19,6 +19,7 @@ Contents
    14. Disease vote vs pseudo-disease (drug scores without pseudo-disease)
    15. Which PageRank? (degree correction x restart probability x small diseases)
    16. Three-step summary: what the PageRank fix brings, and what the vote brings
+   17. Held-out evaluation: the whole pipeline fitted on a training split only
 """
 from __future__ import annotations
 
@@ -1399,9 +1400,9 @@ def vote_comparison(model, X, labels, drg_t, ref_drugs, ns=(10, 50), seed: int =
     return pd.DataFrame(rows), pd.concat(specs, ignore_index=True)
 
 
-###########################################################################################################
+##################################################################################################################
 #------------ 15. Which PageRank? (degree correction x restart probability x small diseases) --------------------#
-###########################################################################################################
+##################################################################################################################
 # The vote showed that the decoder ranks the breast drugs well from the REAL 'breast cancer' node,
 # but badly from the diseases chosen by the PageRank: the problem is upstream, in the disease scores.
 # Suspect: 'stationary' divides the score by the degree, so a disease with 1-2 genes that touches one
@@ -1627,9 +1628,9 @@ def top_disease_table(tops: dict, names, n_genes, configs, n: int = 15) -> pd.Da
     return pd.DataFrame(rows)
 
 
-###########################################################################################################
+###########################################################################################
 #------------ 16. Three-step summary: PageRank fix, then disease vote --------------------#
-###########################################################################################################
+###########################################################################################
 # One ablation, everything else held constant (PCA shrinked profile, healthy tissue, signed z weights,
 # drug null_z). Three steps, each adding ONE change to the previous one:
 #     1. original              PageRank 'stationary', alpha 0.15, no gene filter + pseudo-disease
@@ -1694,3 +1695,195 @@ def improvement_steps(make_model, X, labels, tgt, ref_drugs, dis_t, drg_t, steps
         specs.append(sp.assign(config=name, drug_method=drug))
         print(f"=== {name} : fait", flush=True)
     return pd.DataFrame(rows), pd.concat(specs, ignore_index=True)
+
+
+#########################################################################################################
+#------------ 17. Held-out evaluation: the pipeline fitted on a training split only --------------------#
+#########################################################################################################
+# Everywhere else the model is fitted on ALL the patients. Two things are then learned from the very
+# patients we evaluate: the cohort mean / std and the PCA basis of the profile (fit_cohort), and the
+# null statistics of the degree correction (_fit_null). No label is used, so the leak is mild, but a
+# patient's own expression does help build the directions that produce her profile.
+# Here: stratified K-fold. For every fold the WHOLE pipeline is fitted on the training patients only,
+# then applied to everyone; only the predictions of the held-out patients are kept. Pooling the
+# out-of-fold predictions gives one prediction per patient, each from a model that never saw her,
+# with the full cohort available for the metrics.
+# The healthy tissue (X_ref) is NOT split: those are other people, a reference atlas, not the patients
+# being evaluated. The null controls go through exactly the same folds.
+HOLDOUT_CONFIGS = [
+    ("original", ("stationary", 0.15, 0), "pseudo"),
+    ("+ PageRank corrigé", ("null_z", 0.5, 3), "pseudo"),
+    ("+ vote des maladies", ("null_z", 0.5, 3), "vote"),
+]
+
+
+def _fold_subtypes(F_train, y_train, F_test):
+    """
+    PAM50 subtype predicted for the held-out patients from one stage of the pipeline.
+    Same classifier as the bottleneck figure (standardisation, PCA, balanced logistic regression),
+    fitted on the training fold only.
+    ---
+    Input:
+    - F_train (type:numpy.ndarray): Representation of the training patients
+    - y_train (type:numpy.ndarray): Their subtypes
+    - F_test (type:numpy.ndarray): Representation of the held-out patients
+    ---
+    Output:
+    - pred(type:numpy.ndarray): Predicted subtype of every held-out patient
+    """
+    keep = np.asarray(F_train).std(axis=0) > 0          # constant features: useless and break the scaler
+    A = np.nan_to_num(np.asarray(F_train, dtype=np.float64)[:, keep])
+    B = np.nan_to_num(np.asarray(F_test, dtype=np.float64)[:, keep])
+    return stage_classifier(A.shape[1]).fit(A, y_train).predict(B)
+
+
+def holdout_predictions(make_model, X, labels, configs=None, n_splits: int = 5, vote_n: int = 200,
+                        seed: int = 0):
+    """
+    Stratified K-fold over the patients: fit the pipeline on the training fold, keep the predictions
+    of the held-out fold. Configurations that share the same PageRank settings share the same fitted
+    model (only the drug step differs), so the PageRank runs once for both.
+    ---
+    Input:
+    - make_model (type:callable): make_model(X_fit, **ppr_kwargs) -> model fitted on X_fit
+    - X (type:numpy.ndarray): Expression matrix (patients x genes)
+    - labels (type:numpy.ndarray): Subtype of every patient
+    - configs (type:list or None): (name, PageRank settings, 'pseudo' or 'vote'); None = HOLDOUT_CONFIGS
+    - n_splits (type:int): Number of folds
+    - vote_n (type:int): Number of voting diseases at a 'vote' step
+    - seed (type:int): Random seed of the folds and of the null controls
+    ---
+    Output:
+    - out(type:dict): config -> condition -> {'D': disease scores, 'M': drug scores,
+      'pam_dis': subtype predicted from the diseases, 'pam_drug': from the drugs}, all out of fold
+    - model(type:PatientToDrugModel): Model of the last fold (for vote_ceiling_rank only)
+    """
+    configs = HOLDOUT_CONFIGS if configs is None else configs
+    labels = np.asarray(labels)
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    out, model = {}, None
+    for fold, (tr, te) in enumerate(skf.split(X, labels)):
+        cache = {}
+        for name, ppr, drug in configs:
+            if ppr not in cache:  # one fit (PCA + nulls) and one PageRank per condition, shared
+                m = make_model(X[tr], **ppr_model_kwargs(*ppr))
+                conds = null_conditions(m, X, seed)      # same controls for everyone, split-independent
+                cache[ppr] = (m, {c: m.predict(X, seeds=s) for c, s in conds.items()})
+                model = m
+            m, preds = cache[ppr]
+            null_z = getattr(m, "drug_correct", "none") == "null_z"
+            cfg = out.setdefault(name, {})
+            for c, p in preds.items():
+                D = p["disease_scores"]
+                M = p["drug_scores"] if drug == "pseudo" else vote_drug_scores(
+                    m.kg, m.graph, D, m.rel, m.drug_mean_ if null_z else None,
+                    m.drug_std_ if null_z else None, n=vote_n)[0]
+                r = cfg.setdefault(c, {"D": np.zeros_like(D), "M": np.zeros_like(M),
+                                       "pam_dis": np.empty(len(X), dtype=object),
+                                       "pam_drug": np.empty(len(X), dtype=object)})
+                r["D"][te], r["M"][te] = D[te], M[te]    # only the held-out patients are kept
+                Fd = disease_features(D)
+                r["pam_dis"][te] = _fold_subtypes(Fd[tr], labels[tr], Fd[te])
+                r["pam_drug"][te] = _fold_subtypes(M[tr], labels[tr], M[te])
+            print(f"  pli {fold + 1}/{n_splits} : {name} fait", flush=True)
+    return out, model
+
+
+def holdout_metrics(preds: dict, labels, tgt, ref_drugs, dis_t, drg_t, top: int = 20, seed: int = 0):
+    """
+    Metrics of every configuration on the pooled out-of-fold predictions, real vs null controls.
+    ---
+    Input:
+    - preds (type:dict): Output of holdout_predictions
+    - labels (type:numpy.ndarray): Subtype of every patient
+    - tgt (type:numpy.ndarray): Positions of the 'breast' diseases
+    - ref_drugs (type:numpy.ndarray): Positions of the breast cancer drugs
+    - dis_t (type:list): Output of disease_targets
+    - drg_t (type:list): Output of drug_targets
+    - top (type:int): Size of the top-N drug lists
+    - seed (type:int): Random seed of the bootstrap and permutations
+    ---
+    Output:
+    - summary(type:pandas.DataFrame): config, condition, hit@k, breast_rank_median, median_rank,
+      recall@k, list_similarity, pam50_diseases, pam50_drugs
+    - spec(type:pandas.DataFrame): Output of specificity_metrics with a 'config' column
+    """
+    labels = np.asarray(labels)
+    rows, specs = [], []
+    for name, conds in preds.items():
+        for c, r in conds.items():
+            D, M = r["D"], r["M"]
+            rows.append({"config": name, "condition": c, **hit_rate(D, tgt),
+                         "breast_rank_median": float(np.median(best_target_rank(D, tgt))) if len(tgt)
+                         else np.nan,
+                         **drug_ranks(M, ref_drugs), "list_similarity": list_similarity(M, top),
+                         "pam50_diseases": float(balanced_accuracy_score(labels, r["pam_dis"])),
+                         "pam50_drugs": float(balanced_accuracy_score(labels, r["pam_drug"]))})
+        sp = specificity_metrics(None, None, labels, dis_t, drg_t, tgt, seed=seed,
+                                 preds={c: {"disease_scores": r["D"], "drug_scores": r["M"]}
+                                        for c, r in conds.items()})
+        specs.append(sp.assign(config=name))
+        print(f"=== {name} : métriques hors échantillon faites", flush=True)
+    return pd.DataFrame(rows), pd.concat(specs, ignore_index=True)
+
+
+##########################################################################################
+#------------ 18. Information flow along the pipeline (main.py flow) --------------------#
+##########################################################################################
+FLOW_STAGES = [("expression", "1. expression"), ("signature", "2. signature"),
+               ("diseases", "3. PageRank"), ("pseudo", "4. pseudo-disease"),
+               ("drugs", "5. drugs")]
+
+
+def flow_metrics(make_model, X, labels, col_nodes, configs=None, vote_n: int = 200, seed: int = 0):
+    """
+    What survives of the patient at every stage of the pipeline, for every configuration:
+    cross-validated PAM50 balanced accuracy and mean between-patient similarity, real signatures
+    vs the null controls. A 'vote' configuration has no pseudo-disease stage, so that stage is
+    simply absent from its rows. Configurations sharing a PageRank setting share one fit and one
+    set of predictions.
+    ---
+    Input:
+    - make_model (type:callable): make_model(**ppr_kwargs) -> fitted model
+    - X (type:numpy.ndarray): Expression matrix (patients x genes)
+    - labels (type:numpy.ndarray): Subtype of every patient
+    - col_nodes (type:numpy.ndarray): Global node index of every gene column
+    - configs (type:list or None): (name, PageRank settings, 'pseudo' or 'vote'); None = HOLDOUT_CONFIGS
+    - vote_n (type:int): Number of voting diseases at a 'vote' configuration
+    - seed (type:int): Random seed of the null controls
+    ---
+    Output:
+    - stages(type:pandas.DataFrame): config, condition, stage, balanced_accuracy, similarity
+    """
+    configs = HOLDOUT_CONFIGS if configs is None else configs
+    labels = np.asarray(labels)
+    pos_of = {g: i for i, g in enumerate(col_nodes)}
+    acc_x, sim_x = stage_accuracy(X, labels), patient_similarity(X)   # same for every configuration
+    rows, cache = [], {}
+    for name, ppr, drug in configs:
+        if ppr not in cache:          # one fit and one PageRank per condition, shared
+            m = make_model(**ppr_model_kwargs(*ppr))
+            conds = null_conditions(m, X, seed)
+            cache[ppr] = (m, conds, {c: m.predict(X, seeds=s) for c, s in conds.items()})
+        m, conds, preds = cache[ppr]
+        null_z = getattr(m, "drug_correct", "none") == "null_z"
+        rows.append({"config": name, "condition": "real", "stage": "expression",
+                     "balanced_accuracy": acc_x, "similarity": sim_x})
+        for c, p in preds.items():
+            B = np.zeros(X.shape, dtype=np.float32)
+            for i, s in enumerate(conds[c]):
+                B[i, [pos_of[g] for g in s]] = 1.0
+            feats = {"signature": B, "diseases": disease_features(p["disease_scores"])}
+            if drug == "pseudo":
+                feats["pseudo"] = p["pseudo"]
+                feats["drugs"] = p["drug_scores"]
+            else:
+                feats["drugs"] = vote_drug_scores(m.kg, m.graph, p["disease_scores"], m.rel,
+                                                  m.drug_mean_ if null_z else None,
+                                                  m.drug_std_ if null_z else None, n=vote_n)[0]
+            for stage, F in feats.items():
+                rows.append({"config": name, "condition": c, "stage": stage,
+                             "balanced_accuracy": stage_accuracy(F, labels),
+                             "similarity": patient_similarity(F)})
+            print(f"  {name} / {c:<15} fait", flush=True)
+    return pd.DataFrame(rows)

@@ -20,6 +20,8 @@ Actions
                           model, which diseases come out, then vote vs pseudo-disease with the 2 best settings
     steps                 ONE figure for the report: original -> + corrected PageRank -> + disease vote,
                           what every correction brings and what it does not bring
+    final                 held-out evaluation: the WHOLE pipeline is fitted on a training split only,
+                          every patient is then predicted by a model that never saw her
     none                  do nothing (default)
 
 The settings of every action are defined in ACTION_SETTINGS at the end of this file.
@@ -34,6 +36,7 @@ Examples
     python main.py vote                         # disease vote vs pseudo-disease (figures in ../figures/vote_indicated)
     python main.py pagerank                     # best PageRank, then vote again (figures in ../figures/pagerank_indicated)
     python main.py steps                        # figure de synthese (figures in ../figures/steps_indicated)
+    python main.py final                        # evaluation hors echantillon (figures in ../figures/final_indicated)
 
 Code organisation
     load_data.py   reading of the files (TxGNN graph, omics, normal tissue)
@@ -66,7 +69,7 @@ from signature_denoising import OverlapPatientToDrugModel
 ##########################################################
 #--------------------- Parse command line arguments ------------------#
 ACTIONS = ["run", "specificity", "normal-ref", "signature-diag", "bottleneck", "anchor", "compare",
-           "signature-size", "decoder", "vote", "pagerank", "steps", "none"]
+           "signature-size", "decoder", "vote", "pagerank", "steps", "final", "healthy", "flow", "none"]
 
 parser = argparse.ArgumentParser()
 parser.add_argument(
@@ -76,7 +79,7 @@ parser.add_argument(
     nargs="?",
     default="none",
     help="Action demanded: 'run', 'specificity', 'normal-ref', 'signature-diag', 'bottleneck', 'anchor', 'compare', "
-         "'signature-size', 'decoder', 'vote', 'pagerank', 'steps', or 'none', for informations about each "
+         "'signature-size', 'decoder', 'vote', 'pagerank', 'steps', 'final', or 'none', for informations about each "
          "functions please refer to the README.md file in the root directory of the project."
 )
 args = parser.parse_args()
@@ -803,7 +806,7 @@ def best_model_inputs(args) -> dict:
                 dis_t=an.disease_targets(dis_names), drg_t=an.drug_targets(kg.names(drug_nodes)))
 
 
-def best_model(args, inp: dict, **ppr):
+def best_model(args, inp: dict, X_fit=None, **ppr):
     """
     Fitted best model so far: PCA shrinked profile + healthy tissue + signed PageRank weighted by z +
     drug null_z (= overlap_healthy.config(True, True, "z_signed", drug_correct="null_z")).
@@ -811,6 +814,9 @@ def best_model(args, inp: dict, **ppr):
     Input:
     - args (type:argparse.Namespace): Options (k, top_n, emb_mode, r, std_floor_q, seed_weight, drug_correct)
     - inp (type:dict): Output of best_model_inputs
+    - X_fit (type:numpy.ndarray or None): Patients the model is FITTED on (None = all of them).
+      Give a training split here: the cohort statistics, the PCA basis and the null statistics are
+      then learned on that split only.
     - **ppr (type:dict): PageRank settings (degree_correct, degree_power, alpha, min_disease_genes);
       none = the settings used so far ('stationary', alpha 0.15, no gene filter)
     ---
@@ -821,7 +827,8 @@ def best_model(args, inp: dict, **ppr):
     return OverlapPatientToDrugModel(inp["kg"], inp["graph"], inp["col_nodes"], k=args.k, top_n=args.top_n,
                                      emb_mode=args.emb_mode, rel=inp["rel"], X_ref=inp["X_ref"], r=args.r,
                                      sig_mode="abs", seed_weight=args.seed_weight, std_floor_q=args.std_floor_q,
-                                     drug_correct=args.drug_correct, **ppr).fit(inp["X"])
+                                     drug_correct=args.drug_correct,
+                                     **ppr).fit(inp["X"] if X_fit is None else X_fit)
 
 
 def run_vote_comparison(args, inp: dict, model, name: str, title: str):
@@ -1036,6 +1043,64 @@ def cmd_steps(args):
                  conclusion=args.conclusion)
 
 
+def cmd_final(args):
+    """
+    Evaluation finale hors echantillon : validation croisee en n_splits plis sur la pipeline ENTIERE.
+    Pour chaque pli le modele (statistiques de cohorte, base PCA, statistiques nulles) est ajuste sur
+    les patientes d'entrainement seulement, puis applique aux patientes laissees de cote. Les
+    predictions hors pli sont mises bout a bout : une prediction par patiente, par un modele qui ne
+    l'a jamais vue. Une figure, les memes 3 configurations que l'action 'steps'.
+    ---
+    Input:
+    - args (type:argparse.Namespace): Options of the 'final' command
+    ---
+    Output:
+    - None
+    """
+    inp = best_model_inputs(args)
+    out = inp["out"]
+    configs = [(n, tuple(p), d) for n, p, d in args.steps]
+    names = [n for n, _, _ in configs]
+
+    print(f"\nValidation croisee {args.n_splits} plis sur la pipeline entiere "
+          f"(vote sur {args.vote_n} maladies) :")
+
+    def compute():
+        """K-fold predictions, then the metrics on the pooled out-of-fold predictions."""
+        preds, model = an.holdout_predictions(
+            lambda Xf, **kw: best_model(args, inp, X_fit=Xf, **kw), inp["X"], inp["labels"],
+            configs=configs, n_splits=args.n_splits, vote_n=args.vote_n)
+        su, sp = an.holdout_metrics(preds, inp["labels"], inp["tgt"], inp["ref_drugs"],
+                                    inp["dis_t"], inp["drg_t"])
+        return su, sp
+
+    summary, spec = cached_tables([out / "final_summary.csv", out / "final_specificity.csv"],
+                                  compute, args.force,
+                                  valid=lambda t: list(dict.fromkeys(t[0]["config"])) == names)
+    verdicts = an.specificity_verdicts(spec)
+    verdicts.to_csv(out / "final_verdicts.csv", index=False)
+    ceiling = an.vote_ceiling_rank(best_model(args, inp, **an.ppr_model_kwargs(*configs[-1][1])),
+                                   inp["ref_drugs"])
+
+    pd.set_option("display.width", 240)
+    pd.set_option("display.max_columns", 30)
+    cols = ["pam50_diseases", "pam50_drugs", "hit@10", "breast_rank_median", "median_rank",
+            "list_similarity"]
+    print("\nResume hors echantillon (reel / genes au hasard / memes degres) :")
+    print(summary.pivot_table(index="config", columns="condition", values=cols,
+                              sort=False).round(3).to_string())
+    print(f"Hasard : balanced accuracy {1 / len(set(inp['labels'])):.2f}, "
+          f"rang medicament {len(inp['drug_nodes']) / 2:.0f}")
+    print(f"Plafond (vrai noeud '{an.CEILING_NODE}') : rang median {ceiling:.0f} "
+          f"sur {len(inp['drug_nodes'])}")
+    print("\nVERDICT de specificite (hors echantillon) :")
+    print(verdicts.to_string(index=False))
+    print("\nFigure :")
+    pl.fig_final(summary, spec, names, len(inp["drug_nodes"]), len(inp["dis_names"]),
+                 len(set(inp["labels"])), args.n_splits, fig_path(args, "final.png"),
+                 ceiling=ceiling, ceiling_node=an.CEILING_NODE)
+
+
 #############################
 #------------ Settings of every action --------------------#
 #############################
@@ -1056,6 +1121,119 @@ BEST_MODEL_SETTINGS = dict(
     vote_ns=[10, 50],                   # numbers of voting diseases tested (rank vote)
     align_normals=True,
 )
+
+
+#############################
+#------------ Healthy tissue reference (figure of the report) --------------------#
+#############################
+HEALTHY_CONFIGS = ["cohorte (original)", "normal |z|"]   # keys of analysis.NORMAL_REF_CONFIGS
+
+
+def cmd_healthy(args):
+    """
+    Cohort reference vs healthy tissue reference, on the model of that comparison: no PCA shrinked
+    profile, no gene filter, no drug correction. Only the z-score reference changes. Real
+    signatures vs the two null controls; CSV tables, printed summary and journal-format figure.
+    ---
+    Input:
+    - args (type:argparse.Namespace): Options of the 'healthy' command
+    ---
+    Output:
+    - None
+    """
+    inp = best_model_inputs(args)
+    out, names = inp["out"], list(args.configs)
+    sets = an.reference_sets(inp["kg"], inp["col_nodes"], args.target, an.LITERATURE_GENES)
+
+    def compute():
+        """
+        Metrics of every configuration (one fit and one PageRank per condition).
+        ---
+        Output:
+        - tables(type:tuple): (summary, specificity) with a 'config' column
+        """
+        summaries, specs = [], []
+        for name in names:
+            cfg = dict(an.NORMAL_REF_CONFIGS[name])
+            use_normal = cfg.pop("ref") == "normal"
+            print(f"=== {name}", flush=True)
+            model = ImprovedPatientToDrugModel(inp["kg"], inp["graph"], inp["col_nodes"], k=args.k,
+                                               top_n=args.top_n, degree_correct=args.degree_correct,
+                                               emb_mode=args.emb_mode, rel=inp["rel"],
+                                               X_ref=inp["X_ref"] if use_normal else None,
+                                               **cfg).fit(inp["X"])
+            s, _, sp = an.normal_ref_metrics(model, inp["X"], inp["labels"], inp["col_nodes"], sets,
+                                             inp["tgt"], inp["ref_drugs"], inp["dis_t"], inp["drg_t"])
+            summaries.append(s.assign(config=name))
+            specs.append(sp.assign(config=name))
+        return pd.concat(summaries, ignore_index=True), pd.concat(specs, ignore_index=True)
+
+    summary, spec = cached_tables([out / "healthy_summary.csv", out / "healthy_specificity.csv"],
+                                  compute, args.force,
+                                  valid=lambda t: list(dict.fromkeys(t[0]["config"])) == names)
+    verdicts = an.specificity_verdicts(spec)
+    verdicts.to_csv(out / "healthy_verdicts.csv", index=False)
+
+    pd.set_option("display.width", 240)
+    pd.set_option("display.max_columns", 30)
+    cols = [c for c in summary.columns if c.startswith("pct_")] + \
+           ["hit@10", "breast_rank_median", "median_rank"]
+    print("\nResume (reel / genes au hasard / memes degres) :")
+    print(summary.pivot_table(index="config", columns="condition", values=cols,
+                              sort=False).round(3).to_string())
+    print(f"Hasard : rang maladie {len(inp['dis_names']) / 2:.0f}, "
+          f"rang medicament {len(inp['drug_nodes']) / 2:.0f}")
+    print("\nVERDICT de specificite :")
+    print(verdicts.to_string(index=False))
+    print("\nFigure :")
+    pl.fig_healthy(summary, spec, names, len(inp["drug_nodes"]), len(inp["dis_names"]),
+                   fig_path(args, "healthy.png"), gene_set=args.gene_set)
+
+
+
+#############################
+#------------ Information flow along the pipeline (figure of the report) --------------------#
+#############################
+def cmd_flow(args):
+    """
+    What survives of the patient at every stage of the pipeline, for the three configurations of
+    the 'final' action: cross-validated PAM50 balanced accuracy and between-patient similarity,
+    real signatures vs the null controls. CSV table, printed summary and journal-format figure.
+    ---
+    Input:
+    - args (type:argparse.Namespace): Options of the 'flow' command
+    ---
+    Output:
+    - None
+    """
+    inp = best_model_inputs(args)
+    out, names = inp["out"], [c[0] for c in args.steps]
+
+    def compute():
+        """
+        Stage table of every configuration.
+        ---
+        Output:
+        - tables(type:tuple): (stages,)
+        """
+        return (an.flow_metrics(lambda **ppr: best_model(args, inp, **ppr), inp["X"], inp["labels"],
+                                inp["col_nodes"], configs=args.steps, vote_n=args.vote_n),)
+
+    stages, = cached_tables([out / "flow_stages.csv"], compute, args.force,
+                            valid=lambda t: list(dict.fromkeys(t[0]["config"])) == names)
+
+    pd.set_option("display.width", 240)
+    pd.set_option("display.max_columns", 30)
+    for col in ("balanced_accuracy", "similarity"):
+        print(f"\n{col} (signature reelle) :")
+        real = stages[stages.condition == "real"]
+        print(real.pivot_table(index="config", columns="stage", values=col, sort=False)
+              .reindex(columns=[k for k, _ in an.FLOW_STAGES]).round(3).to_string())
+    print(f"Hasard : balanced accuracy {1 / len(set(inp['labels'])):.2f}")
+    print("\nFigure :")
+    pl.fig_flow(stages, names, [k for k, _ in an.FLOW_STAGES], [l for _, l in an.FLOW_STAGES],
+                len(set(inp["labels"])), fig_path(args, "flow.png"))
+
 
 ACTION_SETTINGS = {
     "run": dict(
@@ -1173,6 +1351,33 @@ ACTION_SETTINGS = {
         conclusion=None,                    # first line of the figure title (None = default sentence)
         force=False,
     ),
+    "final": dict(
+        **DATA_SETTINGS, **MODEL_SETTINGS,
+        out="../results/final",             # '_indicated' added when drug_pool = 'indicated'
+        **{**BEST_MODEL_SETTINGS, "vote_ns": None},
+        steps=an.HOLDOUT_CONFIGS,           # same 3 configurations as the 'steps' action
+        n_splits=5,                         # folds of the held-out evaluation
+        vote_n=200,                         # voting diseases at the 'vote' configuration
+        force=False,
+    ),
+    "flow": dict(
+        **DATA_SETTINGS, **MODEL_SETTINGS,
+        out="../results/flow",              # '_indicated' added when drug_pool = 'indicated'
+        **{**BEST_MODEL_SETTINGS, "vote_ns": None},
+        steps=an.HOLDOUT_CONFIGS,           # same 3 configurations as 'steps' and 'final'
+        vote_n=200,                         # voting diseases at the 'vote' configuration
+        force=False,
+    ),
+    "healthy": dict(
+        **DATA_SETTINGS, **MODEL_SETTINGS,
+        out="../results/healthy",           # '_indicated' added when drug_pool = 'indicated'
+        emb_mode="mix",
+        drug_pool="indicated",              # "all" to reproduce the numbers of the 'normal-ref' run
+        configs=HEALTHY_CONFIGS,            # see analysis.NORMAL_REF_CONFIGS
+        gene_set="literature",              # panel A: 'literature' (PAM50 + drivers) or 'graph'
+        align_normals=True,                 # remove the global tumour / normal offset
+        force=False,
+    ),
 }
 
 ACTION_FUNCTIONS = {
@@ -1188,6 +1393,9 @@ ACTION_FUNCTIONS = {
     "vote": cmd_vote,
     "pagerank": cmd_pagerank,
     "steps": cmd_steps,
+    "final": cmd_final,
+    "healthy": cmd_healthy,
+    "flow": cmd_flow,
 }
 
 

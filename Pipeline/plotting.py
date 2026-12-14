@@ -12,6 +12,7 @@ Contents
     8. Disease vote vs pseudo-disease (main.py vote)
     9. Which PageRank?              (main.py pagerank)
    10. Three-step summary          (main.py steps)
+   11. Held-out evaluation         (main.py final)
 """
 from __future__ import annotations
 
@@ -1327,3 +1328,357 @@ def fig_steps(summary: pd.DataFrame, spec: pd.DataFrame, steps: list, n_drugs: i
     fig.savefig(path, dpi=150)
     plt.close(fig)
     print(f"  {path}")
+
+
+#############################
+#------------ 11. Held-out evaluation (main.py final) --------------------#
+#############################
+EN_CONFIG = {"original": "baseline", "+ PageRank corrigé": "+ corrected PageRank",
+             "+ vote des maladies": "+ disease vote",
+             "cohorte (original)": "cohort reference", "normal |z|": "healthy tissue reference",
+             "normal ↑": "healthy tissue, up genes",
+             "cohorte + corrections": "cohort ref. + corrections",
+             "normal ↑ + corrections": "healthy tissue, up genes + corrections"}
+EN_TARGET = {"Her2 → anti-HER2": "HER2 → anti-HER2", "Luminal → hormono": "Luminal → endocrine"}
+EN_COND = {"real": "real signature", "random": "random genes",
+           "degree_matched": "degree-matched genes"}
+PAPER_RC = {**NR_RC, "font.size": 7.5, "axes.titlesize": 7.8, "axes.labelsize": 7.5,
+            "xtick.labelsize": 7, "ytick.labelsize": 7, "axes.titleweight": "normal",
+            "axes.linewidth": 0.6, "legend.fontsize": 7}
+
+
+def _paper_panel(ax, configs, get, is_auc, fmt, ref, ylab, ttl, letter, ylim=None):
+    """
+    One panel of a journal-format figure: grouped bars real / random / degree-matched, one group
+    per configuration, value label on the real bar, chance line, panel letter.
+    ---
+    Input:
+    - ax (type:matplotlib.axes.Axes): Panel
+    - configs (type:list): Configuration names (keys of EN_CONFIG, x order)
+    - get (type:callable): get(config, condition) -> (value, ci_low, ci_high, p)
+    - is_auc (type:bool): AUROC panel (bars start at 0.5, error bars drawn)
+    - fmt (type:str): Format of the value label, e.g. '{:.2f}'
+    - ref (type:float or None): Chance level (None = no line)
+    - ylab (type:str): y label
+    - ttl (type:str): Panel title
+    - letter (type:str): Panel letter
+    - ylim (type:tuple or None): Explicit y limits (None = automatic)
+    ---
+    Output:
+    - None
+    """
+    x, w = np.arange(len(configs)), 0.26
+    reals = [get(c, "real") for c in configs]
+    base = 0.5 if is_auc else 0.0
+    hi_all = []
+    for j, c in enumerate(NR_COND):
+        v = np.array([get(cfg, c)[0] for cfg in configs], dtype=float)
+        xs = x + (j - 1) * w
+        if c == "real":
+            lo = np.array([r[1] for r in reals])
+            hi = np.array([r[2] for r in reals])
+            ax.bar(xs, v - base, w, bottom=base, color=STEP_COLORS[:len(configs)],
+                   edgecolor="white", linewidth=0.6, label=EN_COND[c],
+                   yerr=np.vstack([v - lo, hi - v]) if is_auc else None, capsize=2,
+                   error_kw={"lw": 0.6})
+            hi_all = hi if is_auc else v
+        else:
+            ax.bar(xs, v - base, w, bottom=base, color=NR_COND[c][1], edgecolor="white",
+                   linewidth=0.6, label=EN_COND[c])
+            hi_all = np.maximum(hi_all, v) if len(hi_all) else v
+
+    span = (max(np.nanmax(hi_all), base) - min(np.nanmin([r[0] for r in reals]), base)) or 1.0
+    for xi, r in zip(x - w, reals):
+        v, _, hv, p = r
+        txt = fmt.format(v) if np.isfinite(v) else "n/a"
+        ax.text(xi, max(hv, base) + span * 0.04, txt + ("*" if (is_auc and p < 0.05) else ""),
+                ha="center", va="bottom", fontsize=6.5, color=INK)
+
+    if ref is not None:
+        ax.axhline(ref, color=INK, ls="--", lw=0.6)
+        if not is_auc:
+            ax.text(len(configs) - 0.45, ref, "chance", ha="right", va="bottom", fontsize=6,
+                    color=INK2)
+    if is_auc:
+        ax.set_ylim(min(0.25, np.nanmin([r[1] for r in reals]) - 0.04), 1.02)
+    elif ylim is not None:
+        ax.set_ylim(*ylim)
+    else:
+        ax.set_ylim(0, max(np.nanmax(hi_all), ref or 0) * 1.25)
+    ax.set_xticks(x, [_wrap(EN_CONFIG.get(c, c)) for c in configs], fontsize=6.5)
+    ax.set_xlim(-0.55, len(configs) - 0.45)
+    ax.set_ylabel(ylab, labelpad=2)
+    ax.set_title(ttl, loc="left", pad=3)
+    ax.text(-0.26, 1.12, letter, transform=ax.transAxes, fontsize=9, fontweight="bold",
+            va="top", ha="left", color=INK)
+    ax.grid(axis="y", color="#e6e6e6", lw=0.5)
+    ax.set_axisbelow(True)
+
+
+def _paper_legend(fig, extra=None):
+    """
+    Shared bottom legend of the journal-format figures.
+    ---
+    Input:
+    - fig (type:matplotlib.figure.Figure): Figure
+    - extra (type:tuple or None): (handle, label) appended to the legend
+    ---
+    Output:
+    - None
+    """
+    from matplotlib.patches import Patch
+    h = [Patch(facecolor=STEP_COLORS[1], edgecolor="white"),
+         Patch(facecolor=NR_COND["random"][1], edgecolor="white"),
+         Patch(facecolor=NR_COND["degree_matched"][1], edgecolor="white")]
+    lab = ["real signature (colour = configuration)", EN_COND["random"], EN_COND["degree_matched"]]
+    if extra is not None:
+        h.append(extra[0])
+        lab.append(extra[1])
+    fig.legend(h, lab, loc="lower center", ncol=len(h), frameon=False,
+               bbox_to_anchor=(0.5, -0.005), columnspacing=1.6, handlelength=1.6)
+
+
+def _save_paper(fig, path):
+    """
+    Save a journal-format figure as PNG (400 dpi) and PDF (vector).
+    ---
+    Input:
+    - fig (type:matplotlib.figure.Figure): Figure
+    - path (type:pathlib.Path or str): PNG path ('.pdf' saved next to it)
+    ---
+    Output:
+    - None
+    """
+    from pathlib import Path
+    path = Path(path)
+    fig.savefig(path, dpi=400)
+    fig.savefig(path.with_suffix(".pdf"))
+    plt.close(fig)
+    print(f"  {path}")
+    print(f"  {path.with_suffix('.pdf')}")
+
+
+def _auc_getter(au: pd.DataFrame, target: str):
+    """
+    Reader of the AUROC table for one target: (auroc, ci_low, ci_high, permutation p).
+    ---
+    Input:
+    - au (type:pandas.DataFrame): Specificity rows with a finite 'auroc'
+    - target (type:str): Target name
+    ---
+    Output:
+    - get(type:callable): get(config, condition) -> tuple of 4 floats
+    """
+    d = au[au.target == target]
+
+    def get(cfg, cond):
+        r = d[(d.config == cfg) & (d.condition == cond)]
+        return (float(r["auroc"].iloc[0]), float(r["ci_low"].iloc[0]), float(r["ci_high"].iloc[0]),
+                float(r["perm_p"].iloc[0]) if r["perm_p"].notna().any() else 1.0) \
+            if len(r) else (np.nan,) * 4
+    return get
+
+
+def _value_getter(summary: pd.DataFrame, col: str, scale: float = 1.0):
+    """
+    Reader of one column of a summary table, in the shape expected by _paper_panel.
+    ---
+    Input:
+    - summary (type:pandas.DataFrame): Table with 'config' and 'condition' columns
+    - col (type:str): Column to read
+    - scale (type:float): Multiplier (100 to turn a fraction into a percentage)
+    ---
+    Output:
+    - get(type:callable): get(config, condition) -> (value, value, value, 1.0)
+    """
+    def get(cfg, cond):
+        r = summary[(summary.config == cfg) & (summary.condition == cond)]
+        v = float(r[col].iloc[0]) * scale if len(r) else np.nan
+        return v, v, v, 1.0
+    return get
+
+
+@_style(**PAPER_RC)
+def fig_final(summary: pd.DataFrame, spec: pd.DataFrame, configs: list, n_drugs: int, n_diseases: int,
+              n_classes: int, n_splits: int, path, ceiling: float = np.nan,
+              ceiling_node: str = "breast cancer"):
+    """
+    Final held-out evaluation, journal format (English, two-column width): six panels, grouped bars
+    real / random genes / degree-matched genes, one group per configuration. Saved as PNG and PDF.
+    ---
+    Input:
+    - summary (type:pandas.DataFrame): Output of analysis.holdout_metrics (summary)
+    - spec (type:pandas.DataFrame): Output of analysis.holdout_metrics (spec)
+    - configs (type:list): Configuration names, in order (French keys of EN_CONFIG)
+    - n_drugs (type:int): Number of ranked drugs (chance rank = n / 2)
+    - n_diseases (type:int): Number of diseases (unused, kept for the call in main.py)
+    - n_classes (type:int): Number of subtypes (chance accuracy = 1 / n)
+    - n_splits (type:int): Number of folds (unused, the caption carries it)
+    - path (type:pathlib.Path or str): Output PNG file ('.pdf' saved next to it)
+    - ceiling (type:float): Median drug rank with the real disease node (NaN = no line)
+    - ceiling_node (type:str): Name of that node
+    ---
+    Output:
+    - None
+    """
+    au = spec[spec["auroc"].notna()]
+    drug_t = [t for t in dict.fromkeys(au[au.objective == "2. médicament"]["target"])][:2]
+    panels = [("pam50_diseases", 1, False, "balanced accuracy", 1 / n_classes,
+               "PAM50 subtype from diseases", "{:.2f}"),
+              ("pam50_drugs", 1, False, "balanced accuracy", 1 / n_classes,
+               "PAM50 subtype from drugs", "{:.2f}"),
+              ("hit@10", 100, False, "patients (%)", None, "Breast disease in top 10", "{:.1f}"),
+              ("median_rank", 1, False, f"median rank (of {n_drugs})", n_drugs / 2,
+               "Breast cancer drug rank", "{:.0f}")]
+    panels += [(t, 1, True, "AUROC", 0.5, f"Specificity: {EN_TARGET.get(t, t)}", "{:.2f}")
+               for t in drug_t]
+
+    fig, axes = plt.subplots(2, 3, figsize=(7.09, 4.3))
+    axes = axes.ravel()
+    for k, (ax, (col, scale, is_auc, ylab, ref, ttl, fmt)) in enumerate(zip(axes, panels)):
+        get = _auc_getter(au, col) if is_auc else _value_getter(summary, col, scale)
+        _paper_panel(ax, configs, get, is_auc, fmt, ref, ylab, ttl, "ABCDEF"[k],
+                     ylim=(0, 1) if col.startswith("pam50") else None)
+        if col == "median_rank" and np.isfinite(ceiling):
+            ax.axhline(ceiling, color="#f47230", ls=":", lw=1.0)
+    for ax in axes[len(panels):]:
+        ax.axis("off")
+
+    from matplotlib.lines import Line2D
+    extra = (Line2D([], [], color="#f47230", ls=":", lw=1.2),
+             f"true '{ceiling_node}' node (D)") if np.isfinite(ceiling) else None
+    _paper_legend(fig, extra)
+    fig.tight_layout(rect=(0, 0.055, 1, 1), h_pad=1.8, w_pad=1.4)
+    _save_paper(fig, path)
+
+
+#############################
+#------------ 12. Healthy tissue reference (main.py healthy) --------------------#
+#############################
+@_style(**PAPER_RC)
+def fig_healthy(summary: pd.DataFrame, spec: pd.DataFrame, configs: list, n_drugs: int,
+                n_diseases: int, path, gene_set: str = "literature"):
+    """
+    Cohort reference vs healthy tissue reference on the uncorrected model, journal format
+    (English, two-column width): six panels, grouped bars real / random genes / degree-matched
+    genes. Saved as PNG and PDF.
+    ---
+    Input:
+    - summary (type:pandas.DataFrame): Rows of analysis.normal_ref_metrics with a 'config' column
+    - spec (type:pandas.DataFrame): Specificity rows with a 'config' column
+    - configs (type:list): Configuration names, in order (French keys of EN_CONFIG)
+    - n_drugs (type:int): Number of ranked drugs (chance rank = n / 2)
+    - n_diseases (type:int): Number of diseases (chance rank = n / 2)
+    - path (type:pathlib.Path or str): Output PNG file ('.pdf' saved next to it)
+    - gene_set (type:str): Gene list of panel A ('literature' or 'graph')
+    ---
+    Output:
+    - None
+    """
+    au = spec[spec["auroc"].notna()]
+    drug_t = [t for t in dict.fromkeys(au[au.objective == "2. médicament"]["target"])][:2]
+    pct = f"pct_{gene_set}"
+    if pct not in summary.columns:
+        pct = next((c for c in summary.columns if c.startswith("pct_")), None)
+    titles = {"pct_literature": "Known breast cancer genes",
+              "pct_graph": "Graph breast genes"}
+    panels = []
+    if pct is not None:
+        panels.append((pct, 1, False, "signature genes (%)", None,
+                       titles.get(pct, "Target genes"), "{:.1f}"))
+    panels += [("hit@10", 100, False, "patients (%)", None, "Breast disease in top 10", "{:.1f}"),
+               ("breast_rank_median", 1, False, f"median rank (of {n_diseases})", n_diseases / 2,
+                "Breast disease rank", "{:.0f}"),
+               ("median_rank", 1, False, f"median rank (of {n_drugs})", n_drugs / 2,
+                "Breast cancer drug rank", "{:.0f}")]
+    panels += [(t, 1, True, "AUROC", 0.5, f"Specificity: {EN_TARGET.get(t, t)}", "{:.2f}")
+               for t in drug_t]
+    panels = panels[:6]
+
+    fig, axes = plt.subplots(2, 3, figsize=(7.09, 4.3))
+    axes = axes.ravel()
+    for k, (ax, (col, scale, is_auc, ylab, ref, ttl, fmt)) in enumerate(zip(axes, panels)):
+        get = _auc_getter(au, col) if is_auc else _value_getter(summary, col, scale)
+        _paper_panel(ax, configs, get, is_auc, fmt, ref, ylab, ttl, "ABCDEF"[k])
+    for ax in axes[len(panels):]:
+        ax.axis("off")
+
+    _paper_legend(fig)
+    fig.tight_layout(rect=(0, 0.055, 1, 1), h_pad=1.8, w_pad=1.4)
+    _save_paper(fig, path)
+
+
+#############################
+#------------ 13. Information flow along the pipeline (main.py flow) --------------------#
+#############################
+@_style(**PAPER_RC)
+def fig_flow(stages: pd.DataFrame, configs: list, stage_keys: list, stage_labels: list,
+             n_classes: int, path, skipped: str = "pseudo"):
+    """
+    What survives of the patient along the pipeline, journal format (English, two-column width):
+    one column per configuration, PAM50 balanced accuracy on the top row and between-patient
+    similarity on the bottom row. A stage absent from a configuration leaves a gap, shaded and
+    labelled. Saved as PNG and PDF.
+    ---
+    Input:
+    - stages (type:pandas.DataFrame): Output of analysis.flow_metrics
+    - configs (type:list): Configuration names, in order (French keys of EN_CONFIG)
+    - stage_keys (type:list): Stage keys, in pipeline order
+    - stage_labels (type:list): Label of every stage (same order)
+    - n_classes (type:int): Number of subtypes (chance accuracy = 1 / n)
+    - path (type:pathlib.Path or str): Output PNG file ('.pdf' saved next to it)
+    - skipped (type:str): Stage key that some configurations do not use
+    ---
+    Output:
+    - None
+    """
+    rowspec = [("balanced_accuracy", "PAM50 balanced accuracy", 1 / n_classes),
+               ("similarity", "between-patient similarity", None)]
+    x = np.arange(len(stage_keys))
+    fig, axes = plt.subplots(2, len(configs), figsize=(7.09, 4.3), sharex=True)
+    axes = np.atleast_2d(axes)
+    for r, (col, ylab, ref) in enumerate(rowspec):
+        for j, cfg in enumerate(configs):
+            ax = axes[r, j]
+            d = stages[stages.config == cfg]
+            used = set(d["stage"])
+            if skipped not in used:               # the vote has no pseudo-disease stage
+                k = stage_keys.index(skipped)
+                ax.axvspan(k - 0.42, k + 0.42, color="#f2f2f2", lw=0, zorder=0)
+                ax.text(k, 1.09, "not used", ha="center", va="top", fontsize=5.5, color=INK2)
+            for cond in list(NR_COND)[::-1]:      # controls first, real on top
+                s = d[d.condition == cond].set_index("stage")[col]
+                y = np.array([s.get(k, np.nan) for k in stage_keys], dtype=float)
+                real = cond == "real"
+                ax.plot(x[~np.isnan(y)], y[~np.isnan(y)], "-o",
+                        color=STEP_COLORS[j % len(STEP_COLORS)] if real else NR_COND[cond][1],
+                        lw=1.1 if real else 0.8, ms=2.6 if real else 2.0, zorder=3 if real else 2,
+                        label=EN_COND[cond])
+                if real:
+                    for xi, v in zip(x, y):
+                        if np.isfinite(v):
+                            ax.text(xi, v + 0.045, f"{v:.2f}", ha="center", va="bottom",
+                                    fontsize=5.8, color=INK)
+            if ref is not None:
+                ax.axhline(ref, color=INK, ls="--", lw=0.6)
+                ax.text(len(x) - 0.5, ref, "chance", ha="right", va="bottom", fontsize=6,
+                        color=INK2)
+            ax.set_ylim(0, 1.12)
+            ax.set_xlim(-0.5, len(x) - 0.5)
+            ax.grid(axis="y", color="#e6e6e6", lw=0.5)
+            ax.set_axisbelow(True)
+            if r == 0:
+                ax.set_title(_wrap(EN_CONFIG.get(cfg, cfg)), loc="left", pad=3)
+            if j == 0:
+                ax.set_ylabel(ylab, labelpad=2)
+            else:
+                ax.tick_params(labelleft=False)
+            ax.text(-0.17, 1.14, "ABCDEF"[r * len(configs) + j], transform=ax.transAxes,
+                    fontsize=9, fontweight="bold", va="top", ha="left", color=INK)
+    for ax in axes[-1]:
+        ax.set_xticks(x, stage_labels, fontsize=5.8, rotation=35, ha="right",
+                      rotation_mode="anchor")
+
+    _paper_legend(fig)
+    fig.tight_layout(rect=(0, 0.055, 1, 1), h_pad=1.2, w_pad=1.0)
+    _save_paper(fig, path)
