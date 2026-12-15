@@ -153,7 +153,7 @@ signature, PageRank, pseudo-disease, drugs), for the same three configurations. 
 is the two-panel version for the report, `flow.png` the detailed one.
 
 <!-- figure: figures/flow_indicated/flow_compact.png -->
-<img src="figures/_placeholder.png" width="100%" alt="flow">
+<img src="figures/flow_indicated/flow.png" width="100%" alt="flow">
 
 ### `healthy` — cohort reference vs healthy tissue reference
 
