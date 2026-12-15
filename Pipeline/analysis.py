@@ -1470,9 +1470,9 @@ def degree_null_stats(model, X, alpha: float):
     pool = model.col_nodes[model.extractor.keep_]
     gdeg = model.graph.degree[model.graph.local_of[pool]]
     null = make_null_seeds("degree_matched", [real[i] for i in pick], pool, gdeg, seed=model.seed)
-    w = model.seed_weights(X)
+    # weights of the DRAWN genes, as in model._fit_null and null_conditions
     raw = personalized_pagerank(model.graph, null, alpha, degree_correct="none",
-                                seed_weights=None if w is None else [w[i] for i in pick])
+                                seed_weights=model.seed_weights_of(X[pick], null))
     return raw.mean(axis=0), raw.std(axis=0) + 1e-12
 
 
@@ -1527,11 +1527,12 @@ def pagerank_grid(model, X, labels, tgt, dis_t, ref_drugs=None, alphas=(0.15, 0.
     g = model.graph
     n_genes = g.degree[g.disease_local]
     conditions = null_conditions(model, X, seed)
-    w = model.seed_weights(X)
+    # weights of the genes of each condition: the controls start with the z of the genes drawn
+    weights = {c: model.seed_weights_of(X, s) for c, s in conditions.items()}
     null_z = getattr(model, "drug_correct", "none") == "null_z"
     rows, specs = [], []
     for alpha in alphas:
-        raws = {c: personalized_pagerank(g, s, alpha, degree_correct="none", seed_weights=w)
+        raws = {c: personalized_pagerank(g, s, alpha, degree_correct="none", seed_weights=weights[c])
                 for c, s in conditions.items()}
         stats = degree_null_stats(model, X, alpha) if "null_z" in corrections else None
         print(f"  PageRank α={alpha:g} : fait", flush=True)
