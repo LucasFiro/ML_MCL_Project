@@ -161,7 +161,7 @@ The two references compared on the model used at the time of that comparison: no
 no gene filter, no drug correction. Only the z-score reference and the std floor change.
 
 <!-- figure: figures/healthy_indicated/healthy.png -->
-<img src="figures/_placeholder.png" width="100%" alt="healthy">
+<img src="figures/healthy_indicated/healthy.png" width="100%" alt="healthy">
 
 ### `pagerank` — which PageRank settings
 
