@@ -510,7 +510,7 @@ def indication_vector(kg: KnowledgeGraph, mode: str = "auto"):
         return None
     print(table.head(4).to_string(index=False))
     best = table[table["row"] != "dot product (no w_rel)"].iloc[0]
-    print(f"-> ligne {best['row']} de w_rels utilisée (AUROC {best['auroc']:.3f})")
+    print(f"-> ligne {best['row']} of w_rels used (AUROC {best['auroc']:.3f})")
     return kg.w_rels[int(best["row"])]
 
 
@@ -922,3 +922,170 @@ class ImprovedPatientToDrugModel(PatientToDrugModel):
         elif null_z:
             out["drug_scores"] = (out["drug_scores"] - self.drug_mean_) / self.drug_std_
         return out
+
+
+#############################################################################################
+#------------ 6. PCA shrinked profile (overlap weighting, random matrix theory) --------------------#
+#############################################################################################
+# The z-scores of one patient against a small healthy reference are noisy. The profile is projected
+# on the PCA basis of the cohort, every direction being weighted by its THEORETICAL overlap with the
+# true direction (spiked model): a direction under the Marchenko-Pastur bulk edge gets weight 0.
+# Only the personal part is denoised; the deviation to the healthy tissue is kept as it is.
+
+def pca_basis(Z_train: np.ndarray, r_max: int):
+    """
+    Top eigenvectors of S = Z^T Z / n and all its eigenvalues, via the SVD of Z (no genes x genes matrix).
+    ---
+    Input:
+    - Z_train (type:numpy.ndarray): Z-scores of the training patients
+    - r_max (type:int): Number of eigenvectors to keep
+    ---
+    Output:
+    - V(type:numpy.ndarray): Matrix (r_max x genes), one eigenvector per row
+    - eig(type:numpy.ndarray): All eigenvalues, decreasing
+    """
+    _, s, Vt = np.linalg.svd(Z_train, full_matrices=False)
+    return Vt[:r_max], s ** 2 / len(Z_train)
+
+
+
+
+
+
+def overlap_weights(eig: np.ndarray, gamma: float) -> np.ndarray:
+    """
+    Profile 4: theoretical squared overlap |<v_hat, v>|^2 of every direction (spiked model, noise
+    variance 1; Paul 2007, Benaych-Georges & Nadakuditi 2011). 0 below the bulk edge (1 + sqrt(gamma))^2.
+    ---
+    Input:
+    - eig (type:numpy.ndarray): Eigenvalues of S
+    - gamma (type:float): p / n
+    ---
+    Output:
+    - w(type:numpy.ndarray): Weight in [0, 1] of every direction
+    """
+    edge = (1 + np.sqrt(gamma)) ** 2
+    w = np.zeros_like(eig, dtype=float)
+    out = eig > edge
+    b = eig[out] - 1 - gamma
+    ell = 0.5 * (b + np.sqrt(b ** 2 - 4 * gamma))           # spike strength from lambda = (1 + l)(1 + gamma / l)
+    w[out] = (1 - gamma / ell ** 2) / (1 + gamma / ell)
+    return np.clip(w, 0, 1)
+
+
+def overlap_denoise(Z: np.ndarray, V: np.ndarray, w: np.ndarray, r: int) -> np.ndarray:
+    """
+    Profile 4: z_tilde_i = sum_{j <= r} w_j c_ij v_j (directions weighted by their overlap).
+    ---
+    Input:
+    - Z (type:numpy.ndarray): Z-scores (patients x genes)
+    - V (type:numpy.ndarray): Eigenvectors (rows)
+    - w (type:numpy.ndarray): Overlap weights
+    - r (type:int): Number of directions used
+    ---
+    Output:
+    - Z_tilde(type:numpy.ndarray): Denoised profiles (patients x genes)
+    """
+    return ((Z @ V[:r].T) * w[:r]) @ V[:r]
+
+
+
+
+
+
+
+
+
+
+#############################
+#------------ Overlap profile inside the pipeline (healthy tissue reference) --------------------#
+#############################
+class OverlapSignatureExtractor(SignatureExtractor):
+    """
+    Signature built on the overlap-weighted PCA profile, expressed against a reference.
+    Only the PERSONAL part (z-scores within the cohort) is denoised; the disease part
+    (tumour mean vs reference mean) is kept as is:
+        profile = (std_T / std_ref) * z_tilde_cohort + (mean_T - mean_ref) / std_ref
+    With the cohort as reference (mean_ref = mean_T, std_ref = std_T) this is z_tilde_cohort.
+    ---
+    Input:
+    - k (type:int): Signature size
+    - mode (type:str): 'abs' (top |profile|), 'up' or 'down'
+    - r (type:int): Number of PCA directions (93 = all those out of the bulk)
+    - signed (type:bool): weights() returns the signed profile values (abs_w) instead of |values|
+    - std_floor_q (type:float): Floor of the reference std (see SignatureExtractor)
+    ---
+    Output:
+    - None
+    """
+
+    def __init__(self, k: int = 100, mode: str = "abs", r: int = 93, signed: bool = False,
+                 std_floor_q: float = 0.0):
+        super().__init__(k, mode, 0.0, std_floor_q)
+        self.r, self.signed = r, signed
+
+    def fit_cohort(self, X: np.ndarray):
+        """
+        Statistics of the tumours, PCA basis and overlap weights (personal part).
+        ---
+        Input:
+        - X (type:numpy.ndarray): Expression of the tumours (patients x genes)
+        ---
+        Output:
+        - self(type:OverlapSignatureExtractor): The fitted extractor
+        """
+        Zc, self.mean_t_, self.std_t_ = zscore(X)
+        self.V_, eig = pca_basis(Zc, self.r)
+        self.w_ = overlap_weights(eig[:self.r], X.shape[1] / X.shape[0])
+        return self
+
+    def profile(self, X: np.ndarray) -> np.ndarray:
+        """
+        Denoised profile of every patient, expressed against the reference (see the class docstring).
+        ---
+        Input:
+        - X (type:numpy.ndarray): Expression matrix (patients x genes)
+        ---
+        Output:
+        - P(type:numpy.ndarray): Matrix (patients x genes)
+        """
+        Zc, _, _ = zscore(X, self.mean_t_, self.std_t_)
+        Zt = overlap_denoise(Zc, self.V_, self.w_, self.r)
+        return (self.std_t_ / self.std_) * Zt + (self.mean_t_ - self.mean_) / self.std_
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        P = self.profile(X)
+        score = {"abs": np.abs(P), "up": P, "down": -P}[self.mode]
+        return top_k_indices(np.where(self.keep_, score, -np.inf), self.k)
+
+    def signed_values(self, X: np.ndarray, idx: np.ndarray) -> np.ndarray:
+        """Profile value (with its sign) of every selected gene."""
+        return np.take_along_axis(self.profile(X), idx, axis=1)
+
+    def weights(self, X: np.ndarray, idx: np.ndarray) -> np.ndarray:
+        v = np.take_along_axis(self.profile(X), idx, axis=1)
+        return v if self.signed else np.abs(v)
+
+
+class OverlapPatientToDrugModel(ImprovedPatientToDrugModel):
+    """
+    ImprovedPatientToDrugModel whose signature comes from OverlapSignatureExtractor.
+    signed=True: abs_w signature, PageRank started with the signed profile values.
+    ---
+    Input:
+    - r (type:int), signed (type:bool): See OverlapSignatureExtractor
+    - other arguments: as ImprovedPatientToDrugModel (X_ref, std_floor_q, min_disease_genes, ...)
+    ---
+    Output:
+    - None
+    """
+
+    def __init__(self, *args, r: int = 93, signed: bool = False, **kwargs):
+        kwargs.setdefault("seed_weight", "z" if signed else "uniform")
+        super().__init__(*args, **kwargs)
+        self.extractor = OverlapSignatureExtractor(self.extractor.k, self.extractor.mode, r, signed,
+                                                   self.extractor.std_floor_q)
+
+    def fit(self, X: np.ndarray, X_ref: np.ndarray | None = None):
+        self.extractor.fit_cohort(X)
+        return super().fit(X, X_ref)
