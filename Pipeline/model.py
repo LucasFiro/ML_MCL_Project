@@ -707,9 +707,9 @@ class PatientToDrugModel:
         pool = self.col_nodes[self.extractor.keep_]  # same allowed genes as the real signature
         gdeg = self.graph.degree[self.graph.local_of[pool]]
         null = make_null_seeds("degree_matched", [real[i] for i in pick], pool, gdeg, seed=self.seed)
-        w = self.seed_weights(X)
+        # weights of the DRAWN genes (same rule as the null controls of analysis.py)
         raw = personalized_pagerank(self.graph, null, self.alpha, degree_correct="none",
-                                    seed_weights=None if w is None else [w[i] for i in pick])
+                                    seed_weights=self.seed_weights_of(X[pick], null))
         self.null_mean_ = raw.mean(axis=0)
         self.null_std_ = raw.std(axis=0) + 1e-12
 
@@ -738,6 +738,31 @@ class PatientToDrugModel:
         if self.seed_weight == "uniform":
             return None
         idx = self.extractor.transform(X)
+        if self.seed_weight == "z":
+            return list(self.extractor.weights(X, idx))
+        v = self.extractor.signed_values(X, idx)
+        return list(np.sign(v) if self.seed_weight == "sign" else v)
+
+    def seed_weights_of(self, X: np.ndarray, seeds: list) -> list | None:
+        """
+        Weights of the GIVEN genes, read on the patient herself. Used by the null controls: the genes
+        drawn at random start the PageRank with THEIR OWN z (or profile value), not with the z of the
+        real signature. The only difference with the real model is then the choice of the genes.
+        ---
+        Input:
+        - X (type:numpy.ndarray): Expression matrix (patients x genes)
+        - seeds (type:list): One array of global node indices per patient (same order as the rows of X)
+        ---
+        Output:
+        - weights(type:list or None): One array of weights per patient (None if seed_weight == 'uniform')
+        """
+        if self.seed_weight == "uniform":
+            return None
+        if getattr(self, "_col_of", None) is None:
+            self._col_of = {int(n): j for j, n in enumerate(self.col_nodes)}
+            assert len(self._col_of) == len(self.col_nodes), \
+                "two gene columns share the same node: node -> column is ambiguous"
+        idx = np.stack([np.array([self._col_of[int(g)] for g in s], dtype=int) for s in seeds])
         if self.seed_weight == "z":
             return list(self.extractor.weights(X, idx))
         v = self.extractor.signed_values(X, idx)
@@ -772,9 +797,12 @@ class PatientToDrugModel:
         Output:
         - pred(type:dict): seeds, disease_scores, pseudo, drug_scores, drug_nodes
         """
-        seeds = self.seeds(X) if seeds is None else seeds
-        # Controls (given seeds): same weights as the real signature, put on other genes
-        dis = self.disease_scores(seeds, self.seed_weights(X))
+        if seeds is None:
+            seeds, weights = self.seeds(X), self.seed_weights(X)
+        else:
+            # Controls (given seeds): weights read on the given genes, not on the real signature
+            weights = self.seed_weights_of(X, seeds)
+        dis = self.disease_scores(seeds, weights)
         pseudo = pseudo_disease_embedding(self.kg, self.graph, seeds, dis, self.emb_mode, self.top_n,
                                           getattr(self, "mix_beta", 0.5))
         if self.anchor != "none":
