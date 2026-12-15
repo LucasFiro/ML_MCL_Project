@@ -14,7 +14,7 @@ use the embeddings (`node_emb.pkl`) and decoder weights (`model.pt`) provided by
 Two sub-goals:
 1. **profile → disease**: does a breast disease come out among the top-k diseases of a patient?
 2. **profile → drugs**: where do drugs indicated for breast cancer rank, and do the right drugs
-   go up for the right patients (anti-HER2 for Her2, hormone therapy for luminal tumours)?
+   go up for the right patients (anti-HER2 for Her2, endocrine therapy for luminal tumours)?
 
 Every result is compared with **null controls** (random genes, degree-matched genes), because
 breast-cancer nodes are hubs of the graph and can come out for any input. A prediction is called
@@ -50,7 +50,7 @@ finds it as the row of `w_rels` that best separates known indication pairs from 
 
 | Step | Original | Final |
 |---|---|---|
-| Model class | `PatientToDrugModel` (`model.py`) | `OverlapPatientToDrugModel` (`signature_denoising.py`) |
+| Model class | `PatientToDrugModel` | `OverlapPatientToDrugModel` |
 | z-score reference | tumour cohort | healthy breast tissue, std floored at its 10 % quantile |
 | Patient profile | z-scores | PCA-shrunk profile, 93 directions |
 | Signature | top-100 \|z\| | top-100 \|profile\| |
@@ -62,8 +62,8 @@ finds it as the row of `w_rels` that best separates known indication pairs from 
 | Drug correction | none | `null_z` |
 | Ranked drugs | all 7,957 | only those with a known indication |
 
-`ImprovedPatientToDrugModel` (`model.py`) sits in between: it adds the optional settings to the
-original class, and behaves exactly like it with its default values.
+All three model classes live in `model.py`. `ImprovedPatientToDrugModel` sits in between: it adds the
+optional settings to the original class, and behaves exactly like it with its default values.
 
 ### PCA-shrunk profile
 
@@ -75,6 +75,9 @@ random matrix theory). Only this personal part is denoised; the tumour-vs-health
 profile = (std_tumour / std_healthy) · z_shrunk + (mean_tumour − mean_healthy) / std_healthy
 ```
 
+The number of directions comes from `python main.py eigen`, which compares the eigenvalue spectrum
+of the gene covariance with the Marchenko–Pastur law and with a permutation null.
+
 ### Disease vote
 
 A weighted sum of DistMult scores equals the score of the weighted mean embedding, because the
@@ -85,27 +88,18 @@ uses **ranks** instead (reciprocal rank fusion), so a drug ranked first by one d
 score(drug) = Σ_d  w_d / (60 + rank of the drug for disease d)      w_d ∝ positive part of the PageRank score
 ```
 
-### Pseudo-disease and anchored variant
+### Pseudo-disease
 
 The pseudo-disease (512-d) is the mean of the seed-gene embeddings (`genes`), the weighted mean of the
 top-10 disease embeddings (`diseases`), or the average of both (`mix`, default).
 
 Averaging loses the disease information: fed to the decoder, the `mix` pseudo-disease ranks
-breast-cancer drugs like a random disease does (`main.py bottleneck`). The anchored variant starts
-from a **real disease node** and moves it by the patient-specific deviation:
+breast-cancer drugs like a random disease does. This is what `python main.py flow` measures, and what
+the disease vote replaces.
 
-```
-h = unit(h_anchor) + λ · (pseudo − cohort mean) / mean deviation norm
-```
-
-- `breast` — anchor = the `breast cancer` node for every patient;
-- `subtype_pred` — anchor = `HER2 positive breast carcinoma` for patients predicted Her2 (out-of-fold,
-  from expression), `breast cancer` otherwise. The other subtype nodes are not usable: `luminal A` and
-  `luminal B` have identical embeddings, and `basal-like` ranks tamoxifen first.
-
-With `λ = 0` everyone gets the anchor's ranking; larger `λ` personalises more. Breast-cancer drugs then
-rank well by construction, so this variant is judged on **personalisation** only. It is used by
-`main.py anchor` and `overlap_healthy.py fig3`, and is not part of the final pipeline.
+> `model.py` also contains an **anchored variant**, which starts from a real disease node and moves it
+> by the patient-specific deviation. It is off by default (`anchor="none"`), no action uses it, and it
+> is not part of the final pipeline. It is kept because it was explored during the project.
 
 ---
 
@@ -135,71 +129,98 @@ cached in `results/ensembl2symbol.csv`.
 
 ## Usage
 
-All scripts are run from `Pipeline/`. `main.py` takes one action and no other option; the settings of
-every action are in `ACTION_SETTINGS`, near the end of `main.py`.
+Everything runs through a single entry point, from `Pipeline/`. `main.py` takes one action and no
+other option; the settings of every action are in `ACTION_SETTINGS`, near the end of `main.py`.
 
 ```bash
 cd Pipeline
 python main.py final            # held-out evaluation of the final pipeline
 ```
 
-### Actions of `main.py`
+### `final` — held-out evaluation of the final pipeline
 
-**Final pipeline** (PCA-shrunk profile, healthy tissue, indicated drugs only)
+5-fold cross-validation over the **whole** pipeline: for every fold the cohort statistics, the PCA
+basis, the null statistics and the subtype classifier are fitted on the training patients only, then
+applied to the held-out patients. Each patient is predicted by a model that never saw her.
 
-| Action | Question |
-|---|---|
-| `final` | 5-fold held-out evaluation: each patient is predicted by a pipeline fitted without her |
-| `steps` | what the corrected PageRank, then the disease vote, each add (fitted on all patients) |
-| `flow` | subtype accuracy and patient similarity at every stage, for the same three configurations |
-| `pagerank` | which degree correction, α and minimum disease size; then vote vs pseudo-disease on the two best |
-| `vote` | disease vote vs pseudo-disease, with the original PageRank settings |
+<!-- figure: figures/final_indicated/final.png -->
+<img src="figures/_placeholder.png" width="100%" alt="final">
 
-`final`, `steps` and `flow` compare the same three configurations:
+### `flow` — where the patient's information is lost
 
-| Name in the CSV files | Name in the paper figures | PageRank | Drug step |
-|---|---|---|---|
-| `original` | baseline | `stationary`, α = 0.15, no size filter | pseudo-disease |
-| `+ PageRank corrigé` | + corrected PageRank | `null_z`, α = 0.5, ≥ 3 genes | pseudo-disease |
-| `+ vote des maladies` | + disease vote | same | vote of 200 diseases |
+Subtype accuracy and between-patient similarity at every stage of the pipeline (expression,
+signature, PageRank, pseudo-disease, drugs), for the same three configurations. `flow_compact.png`
+is the two-panel version for the report, `flow.png` the detailed one.
+
+<!-- figure: figures/flow_indicated/flow_compact.png -->
+<img src="figures/_placeholder.png" width="100%" alt="flow">
+
+### `healthy` — cohort reference vs healthy tissue reference
+
+The two references compared on the model used at the time of that comparison: no PCA-shrunk profile,
+no gene filter, no drug correction. Only the z-score reference and the std floor change.
+
+<!-- figure: figures/healthy_indicated/healthy.png -->
+<img src="figures/_placeholder.png" width="100%" alt="healthy">
+
+### `pagerank` — which PageRank settings
+
+Grid over degree correction × restart probability × minimum disease size, scored on sub-goal 1 only
+and always against the null controls; then which diseases come out of the PageRank, and finally the
+vote compared with the pseudo-disease on the two best settings. Three figures.
+
+<!-- figure: figures/pagerank_indicated/pagerank_1_grid.png -->
+<img src="figures/_placeholder.png" width="100%" alt="pagerank grid">
+
+### `versions` — the earlier figures of the project
+
+What the healthy tissue, the PCA-shrunk profile, the signed z weights and then each correction add,
+one change at a time. `fig1` runs the ladder with signed and unsigned start weights, `fig2` the
+corrections on the last configuration of `fig1`. Set `figure` in `ACTION_SETTINGS` to pick one.
+
+<!-- figure: figures/fig1_signature_indicated/normal_ref_2_summary.png -->
+<img src="figures/_placeholder.png" width="100%" alt="versions">
+
+### `eigen` — eigenvalue spectrum of the gene covariance
+
+Spectrum of the gene covariance against the Marchenko–Pastur law of a pure-noise matrix of the same
+size and against a permutation null (every gene shuffled independently). The eigenvalues above the
+null are the directions that carry real structure: this is what justifies the 93 of the PCA-shrunk
+profile.
+
+<!-- figure: figures/eigen/eigen_spectrum.png -->
+<img src="figures/_placeholder.png" width="100%" alt="eigen spectrum">
+
+### `signature-size` — how big should the signature be
+
+Cross-validated PAM50 prediction from the signature for k = 10 … 5000, against raw expression. The
+regularisation C is chosen by an inner CV in the training fold, for every k: with a fixed C, a small
+k and a large k would not be compared fairly. This is what justifies k = 100.
+
+<!-- figure: figures/signature_size/signature_size.png -->
+<img src="figures/_placeholder.png" width="100%" alt="signature size">
+
+### `run` — the pipeline once, on one configuration
+
+Full pipeline on one configuration: evaluation against the null controls, PAM50 cross-validation,
+degree bias and the ranking of every patient. Uses the original pipeline by default; `improved=True`
+in its settings turns on the first set of improvements (`IMPROVED` in `analysis.py`), not the final
+pipeline.
+
+<!-- figure: figures/run/degree_bias.png -->
+<img src="figures/_placeholder.png" width="100%" alt="run">
+
+### The three configurations of `final` and `flow`
+
+| Name | PageRank | Drug step |
+|---|---|---|
+| `original` | `stationary`, α = 0.15, no size filter | pseudo-disease |
+| `+ corrected PageRank` | `null_z`, α = 0.5, ≥ 3 genes | pseudo-disease |
+| `+ disease vote` | same as above | vote of 200 diseases |
 
 > Here `original` is **not** the original pipeline of the table above: it already uses the PCA-shrunk
 > profile, the healthy reference, the signed weights and the drug correction. Only the PageRank and
 > the drug step change between the three configurations.
-
-**Healthy tissue and signature**
-
-| Action | Question |
-|---|---|
-| `healthy` | cohort vs healthy reference on the original pipeline (report figure, indicated drugs only) |
-| `normal-ref` | same question over five configurations, all drugs ranked |
-| `signature-diag` | which signature settings bring the marker genes back |
-| `signature-size` | information kept by the signature for k = 10 … 5000, vs raw expression |
-
-**First pipeline and diagnostics** (all drugs ranked)
-
-| Action | Question |
-|---|---|
-| `run` | full pipeline on one configuration: evaluation, PAM50 CV, degree bias, ranking per patient |
-| `specificity` | is the prediction specific to the patient? AUROC per target vs null controls |
-| `bottleneck` | at which stage is the patient's information lost? |
-| `decoder` | TxGNN decoder alone, on real disease nodes |
-| `anchor` | anchored variant vs no anchor, for several λ |
-| `compare` | before / after, one improvement at a time |
-
-`run` uses the original pipeline by default. `improved=True` in its settings turns on the first set of
-improvements (`IMPROVED` in `analysis.py`), not the final pipeline.
-
-### Signature ablations: `overlap_healthy.py`
-
-```bash
-python overlap_healthy.py fig1     # healthy tissue, then PCA-shrunk profile, then z weights (signed / unsigned)
-python overlap_healthy.py fig2     # disease-size filter and drug correction, one at a time
-python overlap_healthy.py fig3     # sensitivity to β (genes vs diseases) and λ (anchor)
-python overlap_healthy.py all --drug-pool all --force
-```
-
-`--drug-pool` is `indicated` (default) or `all`; `--force` recomputes the tables.
 
 ### Outputs
 
@@ -209,16 +230,17 @@ Tables go to `results/<action>/` and figures to `figures/<action>/`, with `-` re
 | Action | Main files |
 |---|---|
 | `final` | `final_summary.csv`, `final_specificity.csv`, `final_verdicts.csv`; `final.png` / `.pdf` |
-| `steps` | `steps_summary.csv`, `steps_specificity.csv`, `steps_verdicts.csv`; `steps.png` |
-| `flow` | `flow_stages.csv`; `flow.png` / `.pdf` |
+| `flow` | `flow_stages.csv`; `flow.png` and `flow_compact.png` / `.pdf` |
 | `healthy` | `healthy_summary.csv`, `healthy_specificity.csv`, `healthy_verdicts.csv`; `healthy.png` / `.pdf` |
 | `pagerank` | `pagerank_grid.csv`, `pagerank_choice.csv`, `pagerank_top_diseases.csv`, `pagerank_3_vote_*.csv`; 3 figures |
-| `vote` | `vote_vs_pseudo_*.csv`; `vote_vs_pseudo.png` |
-| `run` | `evaluation_vs_nulls.csv`, `cv_results.csv`, `patient_rankings.csv` (in `results/run/` or `results/improved/`) |
+| `versions` | per figure folder: `normal_ref_summary.csv`, `normal_ref_per_patient.csv`, `normal_ref_specificity.csv`, `normal_ref_verdicts.csv`; 2 figures |
+| `eigen` | `eigen_spectrum.csv`; `eigen_spectrum.png` |
+| `signature-size` | `signature_size.csv`; `signature_size.png` |
+| `run` | `evaluation_vs_nulls.csv`, `cv_results.csv`, `patient_rankings.csv`; `degree_bias.png`, `cv_results.png` |
 
-> **Cached tables.** `pagerank`, `steps`, `final`, `flow`, `healthy` and `overlap_healthy.py` reuse their CSV
-> files when they exist. Changing a setting such as `k`, `r` or `vote_n` does **not** trigger a new
-> computation: set `force=True` in `ACTION_SETTINGS` (or pass `--force` to `overlap_healthy.py`).
+> **Cached tables.** `pagerank`, `final`, `flow`, `healthy` and `versions` reuse their CSV files when
+> they exist. Changing a setting such as `k`, `r` or `vote_n` does **not** trigger a new computation:
+> set `force=True` in `ACTION_SETTINGS`.
 
 ### Run everything (Windows, cmd)
 
@@ -226,8 +248,7 @@ One log per action; UTF-8 output is needed when the output is redirected to a fi
 
 ```bat
 set PYTHONUTF8=1
-for %a in (run specificity compare normal-ref signature-diag bottleneck anchor decoder signature-size healthy vote pagerank steps flow final) do @(echo === %a === & (python main.py %a > ..\logs\%a.log 2>&1 && echo [ok] %a || echo [FAIL] %a))
-python overlap_healthy.py all > ..\logs\overlap_healthy.log 2>&1
+for %a in (run eigen signature-size versions pagerank healthy flow final) do @(echo === %a === & (python main.py %a > ..\logs\%a.log 2>&1 && echo [ok] %a || echo [FAIL] %a))
 ```
 
 ---
@@ -236,32 +257,33 @@ python overlap_healthy.py all > ..\logs\overlap_healthy.log 2>&1
 
 ### Final pipeline (held-out)
 
-`python main.py final` writes the held-out metrics of the three configurations, each against the two null
-controls, to `results/final_indicated/final_summary.csv`. The specificity verdicts are in
+`python main.py final` writes the held-out metrics of the three configurations, each against the two
+null controls, to `results/final_indicated/final_summary.csv`. The specificity verdicts are in
 `final_verdicts.csv` and the figure in `figures/final_indicated/final.png`.
 
 ### First pipeline (transcriptomics, k = 100, all 7,957 drugs ranked)
 
 These results come from the pipeline **before** the PCA-shrunk profile, the corrected PageRank and the
 disease vote. They are what motivated those changes. Drug ranks are out of all drugs, so they cannot
-be compared with the ranks in the `_indicated` folders.
+be compared with the ranks in the `_indicated` folders. Some of the actions that produced them have
+since been removed from `main.py`; they are still reachable from the git history.
 
 | Question | Result |
 |---|---|
 | Sub-goal 1: breast disease in the top-10 diseases | original 0.4 % of patients (below null controls, ~1 %); healthy-tissue reference + `min_disease_genes` 13–15 % vs ~1.5 % for nulls |
 | PAM50 subtype (balanced acc.) at each stage: expression / signature / diseases / pseudo-disease / drugs; nulls | cohort reference 0.75 / 0.63 / 0.50 / 0.44 / 0.37; healthy reference 0.75 / 0.67 / 0.58 / 0.54 / 0.50; nulls ~0.20 |
 | Breast drugs, median rank: `hereditary breast ovarian cancer syndrome` node / `breast cancer` node / pseudo-disease, healthy reference / original `mix` / random disease | 19 / 2,485 / 5,662 / 6,732 / 6,930 |
-| Patient specificity (AUROC): Basal disease / anti-HER2 in Her2 / hormone therapy in luminal | original 0.50 / 0.50 / 0.55; healthy reference (up genes) 0.65 / 0.58 / 0.62 |
+| Patient specificity (AUROC): Basal disease / anti-HER2 in Her2 / endocrine therapy in luminal | original 0.50 / 0.50 / 0.55; healthy reference (up genes) 0.65 / 0.58 / 0.62 |
 | Drug correction (`null_z`): breast drugs, median rank, real vs nulls | 2,760 vs ~2,950: the gain is mostly not patient-specific |
-| Better signature (`signature-diag`): known breast genes in the signature vs downstream drugs | up to 8× enrichment, but drug ranks stay at the null level (~3,000) |
-| Anchor `breast cancer`, λ = 0.25: median rank real vs nulls; hormone therapy / anti-HER2 AUROC | 1,106 vs 1,130; 0.59 (nulls ~0.50) / 0.56 |
+| Better signature: known breast genes in the signature vs downstream drugs | up to 8× enrichment, but drug ranks stay at the null level (~3,000) |
+| Anchor `breast cancer`, λ = 0.25: median rank real vs nulls; endocrine therapy / anti-HER2 AUROC | 1,106 vs 1,130; 0.59 (nulls ~0.50) / 0.56 |
 | Anchor `subtype_pred`: anti-HER2 AUROC | 0.88–0.90 — driven by the subtype classifier, nulls reach the same |
 
 In short, for this first pipeline: the healthy-tissue reference makes the signature biologically
 sounder and clearly improves the disease side, but the patient's information erodes at every stage and
 the averaged pseudo-disease is read by the TxGNN decoder like a random disease, so drugs stay close to
 the null controls. Anchoring on a real disease node fixes the base ranking; the patient adds a small
-but significant signal for hormone therapy, and little beyond the subtype.
+but significant signal for endocrine therapy, and little beyond the subtype.
 
 ---
 
@@ -270,23 +292,21 @@ but significant signal for hormone therapy, and little beyond the subtype.
 ```
 ML_MCL_Project/
 ├── Pipeline/
-│   ├── main.py                   entry point, one action per experiment (settings in ACTION_SETTINGS)
-│   ├── overlap_healthy.py        second entry point: signature ablations (fig1, fig2, fig3)
-│   ├── load_data.py              knowledge graph, TCGA omics, healthy tissue, drug pool (restrict_drugs)
-│   ├── clean_data.py             ids → gene symbols, patients × genes matrix, tumour / normal alignment
-│   ├── model.py                  signature, PageRank, pseudo-disease, anchor, disease vote, drug scoring
-│   ├── signature_denoising.py    PCA-shrunk profile and OverlapPatientToDrugModel (final model)
-│   ├── signature_experiments.py  experiments of the signature study notebook
-│   ├── analysis.py               metrics, null controls, specificity, ablations, held-out evaluation
-│   ├── plotting.py               figures of main.py
-│   ├── eigen_spectrum.py         eigenvalue spectrum of the gene covariance vs Marchenko–Pastur
-│   └── tools.py                  small computation helpers
-├── Exploration/                  notebooks (data exploration, signature_study.ipynb)
-├── Data/                         local data (not versioned)
-├── results/                      tables, one folder per experiment
-├── figures/                      figures, one folder per experiment
-├── figure_archive/               figures of earlier runs
-├── logs/                         run logs
+│   ├── main.py         entry point, one action per experiment (settings in ACTION_SETTINGS)
+│   ├── load_data.py    knowledge graph, TCGA omics, healthy tissue, drug pool (restrict_drugs)
+│   ├── clean_data.py   ids → gene symbols, patients × genes matrix, tumour / normal alignment
+│   ├── model.py        signature, PageRank, pseudo-disease, disease vote, drug scoring,
+│   │                   PCA-shrunk profile (OverlapPatientToDrugModel)
+│   ├── analysis.py     metrics, null controls, specificity, ablations, held-out evaluation,
+│   │                   eigenvalue spectrum
+│   ├── plotting.py     every figure
+│   └── tools.py        small computation helpers
+├── Exploration/        notebooks (data exploration, signature_study.ipynb)
+├── Data/               local data (not versioned)
+├── results/            tables, one folder per experiment
+├── figures/            figures, one folder per experiment
+├── figure_archive/     figures of earlier runs
+├── logs/               run logs
 └── requirements.txt
 ```
 
@@ -300,7 +320,7 @@ ML_MCL_Project/
 - In TxGNN, 133 of the 158 breast diseases (including the luminal A/B and basal-like subtype
   nodes) have no gene edge, so the PageRank cannot reach them.
 - There is no patient-level drug response: personalisation is judged against clinical guidelines
-  (anti-HER2 for Her2, hormone therapy for luminal), approximated with PAM50 labels.
+  (anti-HER2 for Her2, endocrine therapy for luminal), approximated with PAM50 labels.
 - `HER2 positive breast carcinoma` already has indication edges to anti-HER2 drugs in the graph,
   so part of the anti-HER2 result reflects what TxGNN learned, not a discovery.
 - `final` is the only action whose disease and drug metrics are held-out. The others compute them with a
@@ -308,6 +328,9 @@ ML_MCL_Project/
 - `final` refits the cohort statistics, the PCA and the PageRank null statistics in every fold, but the
   settings themselves (93 directions, PageRank correction, 200 voting diseases) were chosen on the full
   cohort, so its results may be slightly optimistic. The tumour / normal offset is also estimated on all patients.
+- The corrected PageRank raises between-patient similarity at the disease stage (`flow`): the model
+  becomes very good at answering "breast cancer" for everyone, which improves sub-goal 1 and costs
+  per-subtype specificity. The two sub-goals pull in opposite directions.
 - All results use transcriptomics. Methylation is not used yet (needs a CpG → gene annotation,
   Illumina 450K manifest).
 
