@@ -144,7 +144,7 @@ basis, the null statistics and the subtype classifier are fitted on the training
 applied to the held-out patients. Each patient is predicted by a model that never saw her.
 
 <!-- figure: figures/final_indicated/final.png -->
-<img src="figures/_placeholder.png" width="100%" alt="final">
+<img src="figures/final_indicated/final.png" width="100%" alt="final">
 
 ### `flow` — where the patient's information is lost
 
