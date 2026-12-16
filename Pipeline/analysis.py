@@ -6,35 +6,28 @@ Contents
      2. Null controls 1 and 2
      3. Degree bias
      4. Sub-goals 1 and 2: real vs null controls
-     5. Cross-validation: PAM50 subtype of unseen patients
-     6. Signature size
-     7. Does the signature talk about breast cancer?
-     8. Patient specificity: main question
-     9. Healthy tissue as reference (Data/normal_<omics>.pkl)
-    10. Stage representations of the patient (used by the flow analysis)
-    11. Disease vote vs pseudo-disease (drug scores without pseudo-disease)
-    12. Which PageRank? (degree correction x restart probability x small diseases)
-    13. Held-out evaluation: the pipeline fitted on a training split only
-    14. Information flow along the pipeline (main.py flow)
-   10. Healthy tissue as reference
-   11. Diagnostic of the signature selection (normal tissue reference)
-   12. Where is the patient's information lost? (bottleneck + decoder on real nodes)
-   13. Anchored variant retested (real disease node + patient's deviation)
-   14. Disease vote vs pseudo-disease (drug scores without pseudo-disease)
-   15. Which PageRank? (degree correction x restart probability x small diseases)
-   16. Three-step summary: what the PageRank fix brings, and what the vote brings
-   17. Held-out evaluation: the whole pipeline fitted on a training split only
+     5. Disease scores as classifier features
+     6. Does the signature talk about breast cancer?
+     7. Patient specificity: main question
+     8. Healthy tissue as reference (Data/normal_<omics>.pkl)
+     9. Stage representations of the patient (used by the flow analysis)
+    10. Ceiling of the disease vote (the real breast cancer node)
+    11. Which PageRank? (degree correction x restart probability x small diseases)
+    12. Held-out evaluation, train / test split and appendix sweeps
+    13. Information flow along the pipeline (main.py flow)
+    14. Eigenvalue spectrum of the gene covariance (justifies r = 81)
 """
 from __future__ import annotations
 
 import warnings
 from itertools import product
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from scipy.stats import rankdata
-from sklearn.linear_model import LogisticRegression, LogisticRegressionCV
-from sklearn.metrics import balanced_accuracy_score, f1_score, roc_auc_score
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import balanced_accuracy_score, roc_auc_score
 from sklearn.model_selection import StratifiedKFold, cross_val_predict, train_test_split
 from sklearn.pipeline import make_pipeline
 from sklearn.decomposition import PCA
@@ -71,29 +64,6 @@ DRIVER_GENES = [
     "PIK3CA", "AKT1", "GATA3", "MAP3K1", "MAP2K4", "KMT2C", "CBFB", "RUNX1", "TBX3", "NF1", "RB1",
 ]
 LITERATURE_GENES = sorted(set(PAM50_GENES + DRIVER_GENES))
-
-# Settings of the original and improved versions (options of main.py run)
-ORIGINAL = {"zref": "cohort", "tumor_only": False, "sig_mode": "abs", "alpha": 0.15,
-            "min_disease_genes": 0, "drug_correct": "none", "std_floor_q": 0.0, "drug_method": "pseudo"}
-IMPROVED = {"zref": "normal", "tumor_only": True, "sig_mode": "up", "alpha": 0.5,
-            "min_disease_genes": 5, "drug_correct": "null_z", "std_floor_q": 0.1}
-
-
-def is_original(args) -> bool:
-    """
-    Tell whether the options correspond to the original version (no improvement).
-    ---
-    Input:
-    - args (type:argparse.Namespace): Command line options
-    ---
-    Output:
-    - original(type:bool): True if every improvement option has its original value
-    """
-    return all(getattr(args, k, v) == v for k, v in ORIGINAL.items())
-
-
-
-
 ############################################################
 #------------ 2. Null controls 1 and 2 --------------------#
 ############################################################
@@ -269,38 +239,8 @@ def drug_ranks(scores: np.ndarray, ref_pos: np.ndarray, ks=(10, 50, 100), pool: 
     return out
 
 
-def evaluate_vs_nulls(model, X: np.ndarray, target_pattern: str = "breast", seed: int = 0) -> pd.DataFrame:
-    """
-    One row per condition (real + null controls) with the metrics of sub-goals 1 and 2.
-    ---
-    Input:
-    - model (type:PatientToDrugModel): Fitted model
-    - X (type:numpy.ndarray): Expression matrix (patients x genes)
-    - target_pattern (type:str): Pattern of the target diseases
-    - seed (type:int): Random seed of the controls
-    ---
-    Output:
-    - table(type:pandas.DataFrame): Metrics indexed by condition
-    """
-    conditions = null_conditions(model, X, seed)
-    dis_names = model.kg.names(model.graph.disease_nodes)
-    tgt = target_diseases(dis_names, target_pattern)
-    print(f"{len(tgt)} target diseases matching '{target_pattern}'")
-
-    rows, ref = [], None
-    for cond, seeds in conditions.items():
-        pred = model.predict(X, seeds=seeds)
-        if ref is None:
-            ref = reference_drugs(model.kg, model.graph.disease_nodes, tgt, pred["drug_nodes"])
-            print(f"{len(ref)} reference drugs (indications of the target diseases)")
-        rows.append({"condition": cond,
-                     **hit_rate(pred["disease_scores"], tgt),
-                     **drug_ranks(pred["drug_scores"], ref)})
-    return pd.DataFrame(rows).set_index("condition").round(3)
-
-
 #########################################################################################
-#------------ 5. Cross-validation: PAM50 subtype of unseen patients --------------------#
+#------------ 5. Disease scores as classifier features --------------------#
 #########################################################################################
 def disease_features(disease_scores: np.ndarray) -> np.ndarray:
     """
@@ -317,152 +257,8 @@ def disease_features(disease_scores: np.ndarray) -> np.ndarray:
     return np.log10(disease_scores + 1e-6)
 
 
-def cross_validate(X: np.ndarray, labels: np.ndarray, model_factory, null_kinds=("random", "degree_matched"),
-                   n_splits: int = 5, seed: int = 0) -> pd.DataFrame:
-    """
-    Can the disease scores recover the PAM50 subtype of unseen patients? Real vs null controls.
-    ---
-    Input:
-    - X (type:numpy.ndarray): Expression matrix (patients x genes)
-    - labels (type:numpy.ndarray): Subtype of every patient
-    - model_factory (type:callable): Output a new unfitted model
-    - null_kinds (type:tuple): Null controls to run
-    - n_splits (type:int): Number of folds
-    - seed (type:int): Random seed
-    ---
-    Output:
-    - cv(type:pandas.DataFrame): Balanced accuracy and macro F1 per fold and condition
-    """
-    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
-    records = []
-    for fold, (tr, te) in enumerate(skf.split(X, labels)):
-        model = model_factory().fit(X[tr])
-        real_seeds = model.seeds(X)
-        gdeg = model.graph.degree[model.graph.local_of[model.col_nodes]]
-        conditions = {"real": real_seeds}
-        for kind in null_kinds:
-            conditions[kind] = make_null_seeds(kind, real_seeds, model.col_nodes, gdeg, seed=seed + fold)
-        for cond, seeds in conditions.items():
-            F = disease_features(model.disease_scores(seeds))
-            clf = make_pipeline(StandardScaler(), LogisticRegression(max_iter=500, C=0.05,
-                                                                     class_weight="balanced"))
-            clf.fit(F[tr], labels[tr])
-            pred = clf.predict(F[te])
-            records.append({"fold": fold, "condition": cond,
-                            "balanced_accuracy": balanced_accuracy_score(labels[te], pred),
-                            "f1_macro": f1_score(labels[te], pred, average="macro")})
-        print(f"  pli {fold + 1}/{n_splits} done")
-    return pd.DataFrame(records)
-
-
-#####################################################
-#------------ 6. Signature size --------------------#
-#####################################################
-# For every k, the PAM50 subtype is predicted (stratified CV) from:
-#     signature_binary    1 if the gene is in the patient's top-k (what the graph sees)
-#     signature_weighted  z-score of the gene if in the top-k, 0 otherwise (keeps strength and sign)
-#     graph (option)      disease scores of the PageRank started from the signature
-# and compared with raw expression (all genes).
-# Regularisation: C is chosen by an INNER CV in the training fold, for every k.
-# With a fixed C, a small k and a large k would not be compared fairly.
-CS = np.logspace(-3, 2, 6)  # regularisation strengths tested in the training fold
-
-
-def signature_classifier():
-    """
-    Logistic regression whose regularisation C is chosen by an INNER cross-validation.
-    ---
-    Input:
-    - None
-    ---
-    Output:
-    - clf(type:sklearn.pipeline.Pipeline): Unfitted classifier
-    """
-    return make_pipeline(StandardScaler(), LogisticRegressionCV(
-        Cs=CS, cv=3, class_weight="balanced", scoring="balanced_accuracy", max_iter=2000))
-
-
-def signature_features(Z: np.ndarray, k: int, keep: np.ndarray | None = None):
-    """
-    Binary and weighted (z-score) matrices of the k most atypical genes of every patient.
-    ---
-    Input:
-    - Z (type:numpy.ndarray): Z-score matrix (patients x genes)
-    - k (type:int): Signature size
-    - keep (type:numpy.ndarray or None): Mask of the allowed genes (None = all)
-    ---
-    Output:
-    - B(type:numpy.ndarray): 1 if the gene is in the signature, 0 otherwise
-    - W(type:numpy.ndarray): z-score if the gene is in the signature, 0 otherwise
-    """
-    score = np.abs(Z) if keep is None else np.where(keep, np.abs(Z), -np.inf)
-    idx = top_k_indices(score, k)
-    B = np.zeros_like(Z, dtype=np.float32)
-    np.put_along_axis(B, idx, 1.0, axis=1)
-    return B, B * Z
-
-
-def signature_size_cv(X, labels, ks, n_splits=5, seed=0, graph_ks=(), kg=None, graph=None, col_nodes=None,
-                      min_expr=0.0) -> pd.DataFrame:
-    """
-    Cross-validated PAM50 prediction for every signature size, vs raw expression.
-    ---
-    Input:
-    - X (type:numpy.ndarray): Expression matrix (patients x genes)
-    - labels (type:numpy.ndarray): Subtype of every patient
-    - ks (type:list): Signature sizes
-    - n_splits (type:int): Number of folds
-    - seed (type:int): Random seed
-    - graph_ks (type:tuple): Sizes also tested through the graph
-    - kg (type:KnowledgeGraph or None): Knowledge graph (graph_ks only)
-    - graph (type:PPRGraph or None): Diffusion graph (graph_ks only)
-    - col_nodes (type:numpy.ndarray or None): Global node index of every gene column
-    - min_expr (type:float): Expression quantile filter
-    ---
-    Output:
-    - res(type:pandas.DataFrame): One row per fold x condition x k (balanced accuracy, chosen C)
-    """
-    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
-    rows = []
-
-    def score(cond, k, F, tr, te, fold):
-        """
-        Fit the classifier on the training fold and store the test balanced accuracy.
-        ---
-        Input:
-        - cond (type:str): Condition name
-        - k (type:int): Signature size
-        - F (type:numpy.ndarray): Feature matrix
-        - tr (type:numpy.ndarray): Training indices
-        - te (type:numpy.ndarray): Test indices
-        - fold (type:int): Fold number
-        ---
-        Output:
-        - None
-        """
-        clf = signature_classifier().fit(F[tr], labels[tr])
-        C = float(clf[-1].C_[0])
-        rows.append({"fold": fold, "condition": cond, "k": k, "C": C,
-                     "balanced_accuracy": balanced_accuracy_score(labels[te], clf.predict(F[te]))})
-
-    for fold, (tr, te) in enumerate(skf.split(X, labels)):
-        _, mean, std = zscore(X[tr])            # statistics learned on the training fold only
-        Z, _, _ = zscore(X, mean, std)
-        keep = mean >= np.quantile(mean, min_expr) if min_expr > 0 else None  # filter learned on the training fold
-        score("raw_expression", X.shape[1], X, tr, te, fold)
-        for k in ks:
-            B, W = signature_features(Z, k, keep)
-            score("signature_binary", k, B, tr, te, fold)
-            score("signature_weighted", k, W, tr, te, fold)
-        for k in graph_ks:
-            model = PatientToDrugModel(kg, graph, col_nodes, k=k, min_expr=min_expr).fit(X[tr])
-            score("graph", k, disease_features(model.disease_scores(model.seeds(X))), tr, te, fold)
-        print(f"  pli {fold + 1}/{n_splits} done")
-    return pd.DataFrame(rows)
-
-
 ###################################################################################
-#------------ 7. Does the signature talk about breast cancer? --------------------#
+#------------ 6. Does the signature talk about breast cancer? --------------------#
 ###################################################################################
 # If a large share of a patient's k genes are breast cancer genes, the method
 # should find breast cancer. We measure the share of every signature in two lists:
@@ -547,7 +343,7 @@ def best_target_rank(disease_scores: np.ndarray, target_pos: np.ndarray) -> np.n
 
 
 #########################################################################
-#------------ 8. Patient specificity: main question --------------------#
+#------------ 7. Patient specificity: main question --------------------#
 #########################################################################
 # (name, targeted subtypes, disease name patterns). Names must also contain 'breast'.
 DISEASE_TARGETS_BRCA = [
@@ -729,7 +525,7 @@ def specificity_verdicts(res: pd.DataFrame) -> pd.DataFrame:
 
 
 #############################################################################################
-#------------ 9. Healthy tissue as reference (Data/normal_<omics>.pkl) --------------------#
+#------------ 8. Healthy tissue as reference (Data/normal_<omics>.pkl) --------------------#
 #############################################################################################
 # Original version: z-scores relative to the cohort. Every patient has breast cancer, so what
 # ALL tumours share (what makes them breast cancers) disappears from the signature; only what
@@ -801,7 +597,7 @@ def normal_ref_metrics(model, X, labels, col_nodes, sets: dict, tgt, ref_drugs, 
 
 
 #############################################################################################
-#------------ 10. Stage representations of the patient (used by the flow analysis) --------------------#
+#------------ 9. Stage representations of the patient (used by the flow analysis) --------------------#
 #############################################################################################
 
 
@@ -883,45 +679,14 @@ def list_similarity(drug_scores: np.ndarray, top: int = 20) -> float:
 
 
 ###########################################################################################################
-#------------ 11. Disease vote vs pseudo-disease (drug scores without pseudo-disease) --------------------#
+#------------ 10. Ceiling of the disease vote (the real breast cancer node) --------------------#
 ###########################################################################################################
-# ONE fitted model, ONE PageRank per condition (real, random genes, same-degree genes): every method
-# only changes the last step (disease scores -> drug scores), so the comparison is exact.
-#     pseudo-disease (before)      : decoder on the pseudo-disease (emb_mode of the model)
+# ONE fitted model, ONE PageRank per condition (real, random genes, same-degree genes): the aggregation
+# only changes the last step (disease scores -> drug scores), so the comparison is exact. The
+# aggregations are compared by the 'sweep' action on vote_agg (A5 of plan_rapport.md):
 #     linear vote               : weighted sum of the decoder scores (ablation: = pseudo-disease 'diseases')
 #     rank vote (n diseases): every disease ranks the drugs, reciprocal rank fusion (model.py 4 ter)
-VOTE_PSEUDO = "pseudo-disease (before)"
 CEILING_NODE = "breast cancer"
-
-
-def vote_method_scores(model, preds: dict, ns, with_linear: bool = True) -> dict:
-    """
-    Drug scores of every method and condition, from the SAME disease scores.
-    ---
-    Input:
-    - model (type:ImprovedPatientToDrugModel): Fitted model with drug_method='pseudo' (drug_correct='null_z' advised)
-    - preds (type:dict): Condition -> output of model.predict
-    - ns (type:list): Numbers of voting diseases tested with the rank vote
-    - with_linear (type:bool): Also the linear vote (ablation)
-    ---
-    Output:
-    - scores(type:dict): Method name -> (kind, number of voting diseases, {condition -> drug scores})
-    """
-    null_z = getattr(model, "drug_correct", "none") == "null_z"
-
-    def vote(D, n, agg):
-        return vote_drug_scores(model.kg, model.graph, D, model.rel, model.drug_mean_ if null_z else None,
-                                model.drug_std_ if null_z else None, n=n, agg=agg)[0]
-
-    out = {VOTE_PSEUDO: ("pseudo", model.top_n, {c: p["drug_scores"] for c, p in preds.items()})}
-    if with_linear:
-        out[f"linear vote ({model.top_n} diseases)"] = (
-            "linear", model.top_n, {c: vote(p["disease_scores"], model.top_n, "linear") for c, p in preds.items()})
-    for n in ns:
-        out[f"rank vote ({n} diseases)"] = ("rrf", n, {c: vote(p["disease_scores"], n, "rrf")
-                                                            for c, p in preds.items()})
-        print(f"  rank vote, {n} diseases: done", flush=True)
-    return out
 
 
 def vote_ceiling_rank(model, ref_drugs, node: str = CEILING_NODE) -> float:
@@ -947,45 +712,8 @@ def vote_ceiling_rank(model, ref_drugs, node: str = CEILING_NODE) -> float:
     return float(np.median(rank_matrix(S)[0, ref_drugs]))
 
 
-def vote_comparison(model, X, labels, drg_t, ref_drugs, ns=(10, 50), seed: int = 0, top: int = 20,
-                    with_linear: bool = True):
-    """
-    Pseudo-disease vs disease vote, real signatures vs null controls: rank of the breast drugs,
-    drug specificity (AUROC anti-HER2 / endocrine), PAM50 subtype found back from the drug scores
-    and similarity of the drug lists between patients.
-    ---
-    Input:
-    - model (type:ImprovedPatientToDrugModel): Fitted model with drug_method='pseudo'
-    - X (type:numpy.ndarray): Expression matrix (patients x genes)
-    - labels (type:numpy.ndarray): Subtype of every patient
-    - drg_t (type:list): Output of drug_targets
-    - ref_drugs (type:numpy.ndarray): Positions of the reference (breast) drugs
-    - ns (type:list): Numbers of voting diseases tested with the rank vote
-    - seed (type:int): Random seed of the controls (0 = same controls as the other experiments)
-    - top (type:int): Size of the top-N drug lists
-    - with_linear (type:bool): Also the linear vote (ablation)
-    ---
-    Output:
-    - summary(type:pandas.DataFrame): method, kind, n_vote, condition, median_rank, recall@k, list_similarity, bacc_drugs
-    - spec(type:pandas.DataFrame): Output of specificity_metrics with 'config' (= method), 'kind' and 'n_vote' columns
-    """
-    preds = {c: model.predict(X, seeds=s) for c, s in null_conditions(model, X, seed).items()}
-    rows, specs = [], []
-    for method, (kind, n_vote, Ms) in vote_method_scores(model, preds, ns, with_linear).items():
-        for cond, M in Ms.items():
-            rows.append({"method": method, "kind": kind, "n_vote": n_vote, "condition": cond,
-                         **drug_ranks(M, ref_drugs),
-                         "list_similarity": list_similarity(M, top), "bacc_drugs": stage_accuracy(M, labels)})
-        sp = specificity_metrics(model, X, labels, [], drg_t, np.array([], dtype=int), seed=seed,
-                                 preds={c: {"disease_scores": preds[c]["disease_scores"], "drug_scores": M}
-                                        for c, M in Ms.items()})
-        specs.append(sp.assign(config=method, kind=kind, n_vote=n_vote))
-        print(f"=== {method} : metrics done", flush=True)
-    return pd.DataFrame(rows), pd.concat(specs, ignore_index=True)
-
-
 ###########################################################################################################
-#------------ 12. Which PageRank? (degree correction x restart probability x small diseases) --------------------#
+#------------ 11. Which PageRank? (degree correction x restart probability x small diseases) --------------------#
 ###########################################################################################################
 # The vote showed that the decoder ranks the breast drugs well from the REAL 'breast cancer' node,
 # but badly from the diseases chosen by the PageRank: the problem is upstream, in the disease scores.
@@ -1143,21 +871,6 @@ def pagerank_grid(model, X, labels, tgt, dis_t, ref_drugs=None, alphas=(0.15, 0.
     return pd.DataFrame(rows), pd.concat(specs, ignore_index=True)
 
 
-def real_top_diseases(model, X, n: int = 10) -> np.ndarray:
-    """
-    Top-n disease positions of the real patients for a fitted model.
-    ---
-    Input:
-    - model (type:PatientToDrugModel): Fitted model
-    - X (type:numpy.ndarray): Expression matrix (patients x genes)
-    - n (type:int): Size of the top lists
-    ---
-    Output:
-    - top(type:numpy.ndarray): Matrix (patients x n) of disease positions
-    """
-    return top_k_indices(model.disease_scores(model.seeds(X), model.seed_weights(X)), n)
-
-
 def pagerank_choice(res: pd.DataFrame, spec: pd.DataFrame) -> pd.DataFrame:
     """
     Rank the PageRank settings on sub-goal 1, always against the null controls:
@@ -1189,36 +902,10 @@ def pagerank_choice(res: pd.DataFrame, spec: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows).sort_values("score", ascending=False).reset_index(drop=True)
 
 
-def top_disease_table(tops: dict, names, n_genes, configs, n: int = 15) -> pd.DataFrame:
-    """
-    Diseases that come back most often in the top 10 of the real patients, for a few settings.
-    ---
-    Input:
-    - tops (type:dict): Setting name -> output of real_top_diseases
-    - names (type:numpy.ndarray): Name of every disease (columns of the disease scores)
-    - n_genes (type:numpy.ndarray): Number of genes of every disease in the diffusion graph
-    - configs (type:list): Settings to describe
-    - n (type:int): Diseases per setting
-    ---
-    Output:
-    - table(type:pandas.DataFrame): config, disease, pct_patients, n_genes, is_breast
-    """
-    rows = []
-    for cfg in configs:
-        top = tops[cfg]
-        counts = np.bincount(top.ravel(), minlength=len(names))
-        for j in np.argsort(-counts)[:n]:
-            rows.append({"config": cfg, "disease": str(names[j]), "pct_patients": 100 * counts[j] / len(top),
-                         "n_genes": int(n_genes[j]), "is_breast": "breast" in str(names[j]).lower()})
-    return pd.DataFrame(rows)
-
-
-
-
 
 
 ###########################################################################################################
-#------------ 13. Held-out evaluation: the pipeline fitted on a training split only --------------------#
+#------------ 12. Held-out evaluation, train / test split and appendix sweeps --------------------#
 ###########################################################################################################
 # Everywhere else the model is fitted on ALL the patients. Two things are then learned from the very
 # patients we evaluate: the cohort mean / std and the PCA basis of the profile (fit_cohort), and the
@@ -1235,6 +922,62 @@ HOLDOUT_CONFIGS = [
     ("+ corrected PageRank", ("null_z", 0.5, 3), "pseudo"),
     ("+ disease vote", ("null_z", 0.5, 3), "vote"),
 ]
+
+# Partial saves. A long action writes one file per unit of work (a fold, a configuration) as soon as
+# that unit is done, in a 'partial' sub-folder. If the run stops in the middle (the machine reboots),
+# the SAME command restarts it: the units already on disk are read back and only the missing ones are
+# computed. The 'partial' folder is only a safety net; it can be deleted once the final CSV files are
+# written, and deleting it forces everything to be recomputed.
+
+
+def partial_npz(path, compute):
+    """
+    Arrays of one unit of work, computed once and read back afterwards.
+    ---
+    Input:
+    - path (type:pathlib.Path or None): File of the unit ('.npz'); None = no partial save
+    - compute (type:callable): compute() -> dict of arrays, run only if the file is missing
+    ---
+    Output:
+    - arrays(type:dict): Arrays of the unit, computed or read back
+    """
+    if path is not None and Path(path).exists():
+        print(f"  <- {Path(path).name} read back", flush=True)
+        with np.load(path, allow_pickle=False) as z:
+            return {k: z[k] for k in z.files}
+    arrays = compute()
+    if path is not None:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        np.savez(Path(path).with_suffix(".tmp.npz"), **arrays)   # written, then renamed: a file that
+        Path(path).with_suffix(".tmp.npz").replace(path)         # exists is always complete
+        print(f"  -> {Path(path).name} saved", flush=True)
+    return arrays
+
+
+def partial_frame(path, compute, expect: str | None = None):
+    """
+    Rows of one unit of work, computed once and read back afterwards (same idea as partial_npz).
+    ---
+    Input:
+    - path (type:pathlib.Path or None): File of the unit ('.csv'); None = no partial save
+    - compute (type:callable): compute() -> pandas.DataFrame, run only if the file is missing
+    - expect (type:str or None): Value every row must have in its 'config' column; a file that does
+      not match was written for another configuration and is recomputed
+    ---
+    Output:
+    - rows(type:pandas.DataFrame): Rows of the unit, computed or read back
+    """
+    if path is not None and Path(path).exists():
+        rows = pd.read_csv(path)
+        if expect is None or set(rows.get("config", [])) == {expect}:
+            print(f"  <- {Path(path).name} read back", flush=True)
+            return rows
+    rows = compute()
+    if path is not None:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        rows.to_csv(path, index=False)
+        print(f"  -> {Path(path).name} saved", flush=True)
+    return rows
 
 
 def sweep_metrics(scores: dict, labels, tgt, ref_drugs, dis_t, drg_t, param: str, value,
@@ -1310,11 +1053,12 @@ def _fold_subtypes(F_train, y_train, F_test):
 
 
 def holdout_predictions(make_model, X, labels, configs=None, n_splits: int = 5, vote_n: int = 200,
-                        seed: int = 0, splits=None):
+                        seed: int = 0, splits=None, partial_dir=None):
     """
     Stratified K-fold over the patients: fit the pipeline on the training fold, keep the predictions
     of the held-out fold. Configurations that share the same PageRank settings share the same fitted
-    model (only the drug step differs), so the PageRank runs once for both.
+    model (only the drug step differs), so the PageRank runs once for both. Every fold is saved as
+    soon as it is done, so a run that stops in the middle is restarted where it was.
     ---
     Input:
     - make_model (type:callable): make_model(X_fit, **ppr_kwargs) -> model fitted on X_fit
@@ -1328,11 +1072,14 @@ def holdout_predictions(make_model, X, labels, configs=None, n_splits: int = 5, 
       K-fold. One pair = one train / test split: the model is fitted on the train patients and only
       the test patients are predicted. Rows outside the evaluated indices stay at zero, so
       holdout_metrics must then be given the same indices through `rows`.
+    - partial_dir (type:pathlib.Path or None): Folder of the partial saves, one file per fold;
+      None = no partial save
     ---
     Output:
     - out(type:dict): config -> condition -> {'D': disease scores, 'M': drug scores,
       'pam_dis': subtype predicted from the diseases, 'pam_drug': from the drugs}, all out of fold
-    - model(type:PatientToDrugModel): Model of the last fold (for vote_ceiling_rank only)
+    - model(type:PatientToDrugModel): Model of the last fold COMPUTED here, None when every fold was
+      read back from a partial save (the caller must then fit its own model)
     """
     configs = HOLDOUT_CONFIGS if configs is None else configs
     labels = np.asarray(labels)
@@ -1343,31 +1090,45 @@ def holdout_predictions(make_model, X, labels, configs=None, n_splits: int = 5, 
         splits = [(np.asarray(tr), np.asarray(te)) for tr, te in splits]
     out, model = {}, None
     for fold, (tr, te) in enumerate(splits):
-        cache = {}
-        for name, ppr, drug in configs:
-            if ppr not in cache:  # one fit (PCA + nulls) and one PageRank per condition, shared
-                m = make_model(X[tr], **ppr_model_kwargs(*ppr))
-                conds = null_conditions(m, X, seed)      # same controls for everyone, split-independent
-                cache[ppr] = (m, {c: m.predict(X, seeds=s) for c, s in conds.items()})
-                model = m
-            m, preds = cache[ppr]
-            null_z = getattr(m, "drug_correct", "none") == "null_z"
-            cfg = out.setdefault(name, {})
-            for c, p in preds.items():
-                D = p["disease_scores"]
-                M = p["drug_scores"] if drug == "pseudo" else vote_drug_scores(
-                    m.kg, m.graph, D, m.rel, m.drug_mean_ if null_z else None,
-                    m.drug_std_ if null_z else None, n=vote_n,
-                    anchor_node=getattr(m, "vote_anchor", None),
-                    anchor_w=getattr(m, "vote_anchor_w", 0.0))[0]
-                r = cfg.setdefault(c, {"D": np.zeros_like(D), "M": np.zeros_like(M),
-                                       "pam_dis": np.empty(len(X), dtype=object),
-                                       "pam_drug": np.empty(len(X), dtype=object)})
-                r["D"][te], r["M"][te] = D[te], M[te]    # only the held-out patients are kept
-                Fd = disease_features(D)
-                r["pam_dis"][te] = _fold_subtypes(Fd[tr], labels[tr], Fd[te])
-                r["pam_drug"][te] = _fold_subtypes(M[tr], labels[tr], M[te])
-            print(f"  pli {fold + 1}/{len(splits)} : {name} done", flush=True)
+
+        def compute_fold(tr=tr, te=te, fold=fold):
+            """Predictions of ONE fold, for every configuration and every condition, at the held-out
+            patients only: one flat dictionary 'config|condition|field' -> array, saved in one file."""
+            nonlocal model
+            arrays, cache = {}, {}
+            for name, ppr, drug in configs:
+                if ppr not in cache:  # one fit (PCA + nulls) and one PageRank per condition, shared
+                    m = make_model(X[tr], **ppr_model_kwargs(*ppr))
+                    conds = null_conditions(m, X, seed)  # same controls for everyone, split-independent
+                    cache[ppr] = (m, {c: m.predict(X, seeds=s) for c, s in conds.items()})
+                    model = m
+                m, preds = cache[ppr]
+                null_z = getattr(m, "drug_correct", "none") == "null_z"
+                for c, p in preds.items():
+                    D = p["disease_scores"]
+                    M = p["drug_scores"] if drug == "pseudo" else vote_drug_scores(
+                        m.kg, m.graph, D, m.rel, m.drug_mean_ if null_z else None,
+                        m.drug_std_ if null_z else None, n=vote_n,
+                        anchor_node=getattr(m, "vote_anchor", None),
+                        anchor_w=getattr(m, "vote_anchor_w", 0.0))[0]
+                    Fd = disease_features(D)
+                    arrays[f"{name}|{c}|D"] = D[te]      # only the held-out patients are kept
+                    arrays[f"{name}|{c}|M"] = M[te]
+                    arrays[f"{name}|{c}|pam_dis"] = np.asarray(
+                        _fold_subtypes(Fd[tr], labels[tr], Fd[te]), dtype=str)
+                    arrays[f"{name}|{c}|pam_drug"] = np.asarray(
+                        _fold_subtypes(M[tr], labels[tr], M[te]), dtype=str)
+                print(f"  pli {fold + 1}/{len(splits)} : {name} done", flush=True)
+            return arrays
+
+        path = None if partial_dir is None else Path(partial_dir) / f"fold{fold + 1}.npz"
+        for key, v in partial_npz(path, compute_fold).items():
+            name, c, field = key.split("|")
+            r = out.setdefault(name, {}).setdefault(c, {})
+            if field in ("D", "M"):                      # full matrices, the other folds fill the rest
+                r.setdefault(field, np.zeros((len(X), v.shape[1]), dtype=v.dtype))[te] = v
+            else:
+                r.setdefault(field, np.empty(len(X), dtype=object))[te] = v
     return out, model
 
 
@@ -1416,14 +1177,15 @@ def holdout_metrics(preds: dict, labels, tgt, ref_drugs, dis_t, drg_t, top: int 
 
 
 #############################
-#------------ 14. Information flow along the pipeline (main.py flow) --------------------#
+#------------ 13. Information flow along the pipeline (main.py flow) --------------------#
 #############################
 FLOW_STAGES = [("expression", "1. expression"), ("signature", "2. signature"),
                ("diseases", "3. PageRank"), ("pseudo", "4. pseudo-disease"),
                ("drugs", "5. drugs")]
 
 
-def flow_metrics(make_model, X, labels, col_nodes, configs=None, vote_n: int = 200, seed: int = 0):
+def flow_metrics(make_model, X, labels, col_nodes, configs=None, vote_n: int = 200, seed: int = 0,
+                 partial_dir=None):
     """
     What survives of the patient at every stage of the pipeline, for every configuration:
     cross-validated PAM50 balanced accuracy and mean between-patient similarity, real signatures
@@ -1439,6 +1201,8 @@ def flow_metrics(make_model, X, labels, col_nodes, configs=None, vote_n: int = 2
     - configs (type:list or None): (name, PageRank settings, 'pseudo' or 'vote'); None = HOLDOUT_CONFIGS
     - vote_n (type:int): Number of voting diseases at a 'vote' configuration
     - seed (type:int): Random seed of the null controls
+    - partial_dir (type:pathlib.Path or None): Folder of the partial saves, one file per
+      configuration; None = no partial save
     ---
     Output:
     - stages(type:pandas.DataFrame): config, condition, stage, balanced_accuracy, similarity
@@ -1447,41 +1211,48 @@ def flow_metrics(make_model, X, labels, col_nodes, configs=None, vote_n: int = 2
     labels = np.asarray(labels)
     pos_of = {g: i for i, g in enumerate(col_nodes)}
     acc_x, sim_x = stage_accuracy(X, labels), patient_similarity(X)   # same for every configuration
-    rows, cache = [], {}
-    for name, ppr, drug in configs:
-        if ppr not in cache:          # one fit and one PageRank per condition, shared
-            m = make_model(**ppr_model_kwargs(*ppr))
-            conds = null_conditions(m, X, seed)
-            cache[ppr] = (m, conds, {c: m.predict(X, seeds=s) for c, s in conds.items()})
-        m, conds, preds = cache[ppr]
-        null_z = getattr(m, "drug_correct", "none") == "null_z"
-        rows.append({"config": name, "condition": "real", "stage": "expression",
-                     "balanced_accuracy": acc_x, "similarity": sim_x})
-        for c, p in preds.items():
-            B = np.zeros(X.shape, dtype=np.float32)
-            for i, s in enumerate(conds[c]):
-                B[i, [pos_of[g] for g in s]] = 1.0
-            feats = {"signature": B, "diseases": disease_features(p["disease_scores"])}
-            if drug == "pseudo":
-                feats["pseudo"] = p["pseudo"]
-                feats["drugs"] = p["drug_scores"]
-            else:
-                feats["drugs"] = vote_drug_scores(m.kg, m.graph, p["disease_scores"], m.rel,
-                                                  m.drug_mean_ if null_z else None,
-                                                  m.drug_std_ if null_z else None, n=vote_n,
-                                                  anchor_node=getattr(m, "vote_anchor", None),
-                                                  anchor_w=getattr(m, "vote_anchor_w", 0.0))[0]
-            for stage, F in feats.items():
-                rows.append({"config": name, "condition": c, "stage": stage,
-                             "balanced_accuracy": stage_accuracy(F, labels),
-                             "similarity": patient_similarity(F)})
-            print(f"  {name} / {c:<15} done", flush=True)
-    return pd.DataFrame(rows)
+    out, cache = [], {}
+    for i, (name, ppr, drug) in enumerate(configs):
+
+        def compute_config(name=name, ppr=ppr, drug=drug):
+            """Rows of ONE configuration: every stage, every condition."""
+            if ppr not in cache:      # one fit and one PageRank per condition, shared
+                m = make_model(**ppr_model_kwargs(*ppr))
+                conds = null_conditions(m, X, seed)
+                cache[ppr] = (m, conds, {c: m.predict(X, seeds=s) for c, s in conds.items()})
+            m, conds, preds = cache[ppr]
+            null_z = getattr(m, "drug_correct", "none") == "null_z"
+            rows = [{"config": name, "condition": "real", "stage": "expression",
+                     "balanced_accuracy": acc_x, "similarity": sim_x}]
+            for c, p in preds.items():
+                B = np.zeros(X.shape, dtype=np.float32)
+                for j, s in enumerate(conds[c]):
+                    B[j, [pos_of[g] for g in s]] = 1.0
+                feats = {"signature": B, "diseases": disease_features(p["disease_scores"])}
+                if drug == "pseudo":
+                    feats["pseudo"] = p["pseudo"]
+                    feats["drugs"] = p["drug_scores"]
+                else:
+                    feats["drugs"] = vote_drug_scores(m.kg, m.graph, p["disease_scores"], m.rel,
+                                                      m.drug_mean_ if null_z else None,
+                                                      m.drug_std_ if null_z else None, n=vote_n,
+                                                      anchor_node=getattr(m, "vote_anchor", None),
+                                                      anchor_w=getattr(m, "vote_anchor_w", 0.0))[0]
+                for stage, F in feats.items():
+                    rows.append({"config": name, "condition": c, "stage": stage,
+                                 "balanced_accuracy": stage_accuracy(F, labels),
+                                 "similarity": patient_similarity(F)})
+                print(f"  {name} / {c:<15} done", flush=True)
+            return pd.DataFrame(rows)
+
+        path = None if partial_dir is None else Path(partial_dir) / f"flow_config{i + 1}.csv"
+        out.append(partial_frame(path, compute_config, expect=name))
+    return pd.concat(out, ignore_index=True)
 
 
 
 ###########################################################################################################
-#------------ 15. Eigenvalue spectrum of the gene covariance (justifies r = 93) --------------------#
+#------------ 14. Eigenvalue spectrum of the gene covariance (justifies r = 81) --------------------#
 ###########################################################################################################
 # Spectrum of S = XtX / n (X = z-scored expression, patients x genes), compared with the
 # Marchenko-Pastur law of a pure-noise matrix of the same size, and with a permutation null (every

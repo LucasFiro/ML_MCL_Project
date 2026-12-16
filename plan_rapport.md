@@ -20,7 +20,7 @@ Budget : **4 pages**. Le corps du rapport ne contient que les **figures finales*
 |---|---|---|---|
 | Référence du z-score | cohorte / tissu sain | **tissu sain** | A2 |
 | Débruitage PCA (overlap shrinkage) | avec / sans | **avec** | A2 |
-| Nombre de directions `r` | — | **93** (spikes hors du bulk) | A1 |
+| Nombre de directions `r` | — | **81** (spikes hors du bulk, patientes d'entraînement) | A1 |
 | Plancher de l'écart-type `std_floor_q` | 0 … 0.3 | **0.1** | A7 |
 
 ## 2. Signature
@@ -166,7 +166,7 @@ Trois panneaux, les mêmes partout, une courbe par condition (réel, `random`, `
 
 | # | Étude | Type | Balayage | Justifie |
 |---|---|---|---|---|
-| **A1** | Spectre des valeurs propres | histogramme + bulk de Marchenko-Pastur | — | `r` = 93 |
+| **A1** | Spectre des valeurs propres | histogramme + bulk de Marchenko-Pastur | — | `r` = 81 |
 | **A2** | Ablations du profil | barres groupées | cohorte vs tissu sain · avec/sans PCA | section 1 |
 | **A3** | Taille de la signature | courbes | `k` ∈ {10, 50, 100, 500, 1000} | section 2 |
 | **A4** | Corrections du PageRank | barres groupées | correction · α · taille minimale | section 3 |
