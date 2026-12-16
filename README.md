@@ -14,7 +14,7 @@ use the embeddings (`node_emb.pkl`) and decoder weights (`model.pt`) provided by
 Two sub-goals:
 1. **profile → disease**: does a breast disease come out among the top-k diseases of a patient?
 2. **profile → drugs**: where do drugs indicated for breast cancer rank, and do the right drugs
-   go up for the right patients (anti-HER2 for Her2, hormone therapy for luminal tumours)?
+   go up for the right patients (anti-HER2 for Her2, endocrine therapy for luminal tumours)?
 
 Every result is compared with **null controls** (random genes, degree-matched genes), because
 breast-cancer nodes are hubs of the graph and can come out for any input. A prediction is called
@@ -50,6 +50,7 @@ finds it as the row of `w_rels` that best separates known indication pairs from 
 
 | Step | Original | Final |
 |---|---|---|
+
 | Model class | `PatientToDrugModel` (`model.py`) | `OverlapPatientToDrugModel` (`model.py`) |
 | z-score reference | tumour cohort | healthy breast tissue, std floored at its 10 % quantile |
 | Patient profile | z-scores | PCA-shrunk profile, 81 directions |
@@ -62,8 +63,8 @@ finds it as the row of `w_rels` that best separates known indication pairs from 
 | Drug correction | none | `null_z` |
 | Ranked drugs | all 7,957 | only those with a known indication |
 
-`ImprovedPatientToDrugModel` (`model.py`) sits in between: it adds the optional settings to the
-original class, and behaves exactly like it with its default values.
+All three model classes live in `model.py`. `ImprovedPatientToDrugModel` sits in between: it adds the
+optional settings to the original class, and behaves exactly like it with its default values.
 
 ### PCA-shrunk profile
 
@@ -75,6 +76,9 @@ random matrix theory). Only this personal part is denoised; the tumour-vs-health
 profile = (std_tumour / std_healthy) · z_shrunk + (mean_tumour − mean_healthy) / std_healthy
 ```
 
+The number of directions comes from `python main.py eigen`, which compares the eigenvalue spectrum
+of the gene covariance with the Marchenko–Pastur law and with a permutation null.
+
 ### Disease vote
 
 A weighted sum of DistMult scores equals the score of the weighted mean embedding, because the
@@ -85,7 +89,7 @@ uses **ranks** instead (reciprocal rank fusion), so a drug ranked first by one d
 score(drug) = Σ_d  w_d / (60 + rank of the drug for disease d)      w_d ∝ positive part of the PageRank score
 ```
 
-### Pseudo-disease and anchored variant
+### Pseudo-disease
 
 The pseudo-disease (512-d) is the mean of the seed-gene embeddings (`genes`), the weighted mean of the
 top-10 disease embeddings (`diseases`), or the average of both (`mix`, default).
@@ -105,6 +109,14 @@ well **by construction**: this variant is judged on personalisation (between-pat
 the specificity AUROC, never on the breast-drug rank. The earlier anchored variant, which moved a real
 disease embedding by the patient's deviation (`h = unit(h_anchor) + λ · deviation`), is no longer in
 the code.
+=======
+breast-cancer drugs like a random disease does. This is what `python main.py flow` measures, and what
+the disease vote replaces.
+
+> `model.py` also contains an **anchored variant**, which starts from a real disease node and moves it
+> by the patient-specific deviation. It is off by default (`anchor="none"`), no action uses it, and it
+> is not part of the final pipeline. It is kept because it was explored during the project.
+
 
 ---
 
@@ -134,15 +146,15 @@ cached in `results/ensembl2symbol.csv`.
 
 ## Usage
 
-All scripts are run from `Pipeline/`. `main.py` takes one action and no other option; the settings of
-every action are in `ACTION_SETTINGS`, near the end of `main.py`.
+Everything runs through a single entry point, from `Pipeline/`. `main.py` takes one action and no
+other option; the settings of every action are in `ACTION_SETTINGS`, near the end of `main.py`.
 
 ```bash
 cd Pipeline
 python main.py final            # held-out evaluation of the final pipeline
 ```
 
-### Actions of `main.py`
+### `final` — held-out evaluation of the final pipeline
 
 Six actions, one per figure of `plan_rapport.md`: **R** = report, **A** = appendix. All of them use the
 final pipeline (PCA-shrunk profile, healthy tissue, indicated drugs only).
@@ -161,15 +173,12 @@ kept unseen until the final figure. The setting swept by `sweep` is `param`, a k
 
 `final` and `flow` compare the same three configurations:
 
-| Name in the CSV files | Name in the paper figures | PageRank | Drug step |
-|---|---|---|---|
-| `original` | baseline | `stationary`, α = 0.15, no size filter | pseudo-disease |
-| `+ PageRank corrigé` | + corrected PageRank | `null_z`, α = 0.5, ≥ 3 genes | pseudo-disease |
-| `+ vote des maladies` | + disease vote | same | vote of 200 diseases |
+Subtype accuracy and between-patient similarity at every stage of the pipeline (expression,
+signature, PageRank, pseudo-disease, drugs), for the same three configurations. `flow_compact.png`
+is the two-panel version for the report, `flow.png` the detailed one.
 
-> Here `original` is **not** the original pipeline of the table above: it already uses the PCA-shrunk
-> profile, the healthy reference, the signed weights and the drug correction. Only the PageRank and
-> the drug step change between the three configurations.
+<!-- figure: figures/flow_indicated/flow_compact.png -->
+<img src="figures/flow_indicated/flow.png" width="100%" alt="flow">
 
 ### Train / test split
 
@@ -241,8 +250,8 @@ change the signature itself, so they refit the whole pipeline for every value �
 
 ### Final pipeline (held-out)
 
-`python main.py final` writes the held-out metrics of the three configurations, each against the two null
-controls, to `results/final_indicated/final_summary.csv`. The specificity verdicts are in
+`python main.py final` writes the held-out metrics of the three configurations, each against the two
+null controls, to `results/final_indicated/final_summary.csv`. The specificity verdicts are in
 `final_verdicts.csv` and the figure in `figures/final_indicated/final.png`.
 
 ### First pipeline (transcriptomics, k = 100, all 7,957 drugs ranked)
@@ -259,17 +268,17 @@ measured, not as something that can be re-run.
 | Sub-goal 1: breast disease in the top-10 diseases | original 0.4 % of patients (below null controls, ~1 %); healthy-tissue reference + `min_disease_genes` 13–15 % vs ~1.5 % for nulls |
 | PAM50 subtype (balanced acc.) at each stage: expression / signature / diseases / pseudo-disease / drugs; nulls | cohort reference 0.75 / 0.63 / 0.50 / 0.44 / 0.37; healthy reference 0.75 / 0.67 / 0.58 / 0.54 / 0.50; nulls ~0.20 |
 | Breast drugs, median rank: `hereditary breast ovarian cancer syndrome` node / `breast cancer` node / pseudo-disease, healthy reference / original `mix` / random disease | 19 / 2,485 / 5,662 / 6,732 / 6,930 |
-| Patient specificity (AUROC): Basal disease / anti-HER2 in Her2 / hormone therapy in luminal | original 0.50 / 0.50 / 0.55; healthy reference (up genes) 0.65 / 0.58 / 0.62 |
+| Patient specificity (AUROC): Basal disease / anti-HER2 in Her2 / endocrine therapy in luminal | original 0.50 / 0.50 / 0.55; healthy reference (up genes) 0.65 / 0.58 / 0.62 |
 | Drug correction (`null_z`): breast drugs, median rank, real vs nulls | 2,760 vs ~2,950: the gain is mostly not patient-specific |
-| Better signature (`signature-diag`): known breast genes in the signature vs downstream drugs | up to 8× enrichment, but drug ranks stay at the null level (~3,000) |
-| Anchor `breast cancer`, λ = 0.25: median rank real vs nulls; hormone therapy / anti-HER2 AUROC | 1,106 vs 1,130; 0.59 (nulls ~0.50) / 0.56 |
+| Better signature: known breast genes in the signature vs downstream drugs | up to 8× enrichment, but drug ranks stay at the null level (~3,000) |
+| Anchor `breast cancer`, λ = 0.25: median rank real vs nulls; endocrine therapy / anti-HER2 AUROC | 1,106 vs 1,130; 0.59 (nulls ~0.50) / 0.56 |
 | Anchor `subtype_pred`: anti-HER2 AUROC | 0.88–0.90 — driven by the subtype classifier, nulls reach the same |
 
 In short, for this first pipeline: the healthy-tissue reference makes the signature biologically
 sounder and clearly improves the disease side, but the patient's information erodes at every stage and
 the averaged pseudo-disease is read by the TxGNN decoder like a random disease, so drugs stay close to
 the null controls. Anchoring on a real disease node fixes the base ranking; the patient adds a small
-but significant signal for hormone therapy, and little beyond the subtype.
+but significant signal for endocrine therapy, and little beyond the subtype.
 
 ---
 
@@ -301,7 +310,7 @@ ML_MCL_Project/
 - In TxGNN, 133 of the 158 breast diseases (including the luminal A/B and basal-like subtype
   nodes) have no gene edge, so the PageRank cannot reach them.
 - There is no patient-level drug response: personalisation is judged against clinical guidelines
-  (anti-HER2 for Her2, hormone therapy for luminal), approximated with PAM50 labels.
+  (anti-HER2 for Her2, endocrine therapy for luminal), approximated with PAM50 labels.
 - `HER2 positive breast carcinoma` already has indication edges to anti-HER2 drugs in the graph,
   so part of the anti-HER2 result reflects what TxGNN learned, not a discovery.
 - `final` is the only action whose disease and drug metrics are held-out. The others compute them with a
@@ -309,6 +318,9 @@ ML_MCL_Project/
 - `final` refits the cohort statistics, the PCA and the PageRank null statistics in every fold, but the
   settings themselves (81 directions, PageRank correction, 200 voting diseases) were chosen on the full
   cohort, so its results may be slightly optimistic. The tumour / normal offset is also estimated on all patients.
+- The corrected PageRank raises between-patient similarity at the disease stage (`flow`): the model
+  becomes very good at answering "breast cancer" for everyone, which improves sub-goal 1 and costs
+  per-subtype specificity. The two sub-goals pull in opposite directions.
 - All results use transcriptomics. Methylation is not used yet (needs a CpG → gene annotation,
   Illumina 450K manifest).
 
