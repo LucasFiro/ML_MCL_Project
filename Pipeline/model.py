@@ -369,7 +369,7 @@ def drug_votes(S: np.ndarray, agg: str = "rrf", rrf_k: float = 60.0) -> np.ndarr
 
 def vote_drug_scores(kg: KnowledgeGraph, graph: PPRGraph, disease_scores: np.ndarray, rel: np.ndarray | None = None,
                      drug_mean: np.ndarray | None = None, drug_std: np.ndarray | None = None, n: int = 10,
-                     agg: str = "rrf", weight: str = "score", rrf_k: float = 60.0, batch: int = 64,
+                     agg: str = "rrf", weight: str = "score", rrf_k: float = 60.0, batch: int = 16,
                      anchor_node: str | None = None, anchor_w: float = 0.0):
     """
     Drug scores of every patient = weighted vote of her top-n diseases, each one decoded separately.
@@ -387,7 +387,10 @@ def vote_drug_scores(kg: KnowledgeGraph, graph: PPRGraph, disease_scores: np.nda
     - agg (type:str): See drug_votes
     - weight (type:str): See disease_weights
     - rrf_k (type:float): See drug_votes
-    - batch (type:int): Patients processed together
+    - batch (type:int): Patients processed together. The result does not depend on it (every patient
+      votes on her own diseases); only the size of the intermediate matrices does. Kept small: the
+      ranking of a batch allocates two int64 matrices (diseases of the batch x drugs), and that peak
+      is what made the machine reboot on long runs.
     - anchor_node (type:str or None): Disease added to the voters of EVERY patient (None = none).
       Vote transposition of the anchored variant: a real disease votes for everyone, the diseases
       of the patient share what is left.
@@ -1060,7 +1063,7 @@ class OverlapSignatureExtractor(SignatureExtractor):
     Input:
     - k (type:int): Signature size
     - mode (type:str): 'abs' (top |profile|), 'up' or 'down'
-    - r (type:int): Number of PCA directions (93 = all those out of the bulk)
+    - r (type:int): Number of PCA directions (81 = all those out of the bulk, training patients)
     - signed (type:bool): weights() returns the signed profile values (abs_w) instead of |values|
     - std_floor_q (type:float): Floor of the reference std (see SignatureExtractor)
     ---

@@ -81,108 +81,9 @@ def _finish(fig, path):
 
 
 
-#############################################################
-#------------ 1. Figures of main.py run --------------------#
-#############################################################
-def plot_cv_results(cv: pd.DataFrame, path=None, metric="balanced_accuracy"):
-    """
-    Real vs null controls in cross-validation, one point per fold.
-    ---
-    Input:
-    - cv (type:pandas.DataFrame): Output of cross_validate
-    - path (type:pathlib.Path or None): Output PNG file
-    - metric (type:str): Column to plot
-    ---
-    Output:
-    - None
-    """
-    conds = list(cv["condition"].unique())
-    fig, ax = plt.subplots(figsize=(6, 4))
-    for i, c in enumerate(conds):
-        v = cv.loc[cv["condition"] == c, metric].to_numpy()
-        ax.bar(i, v.mean(), color=PALETTE[i % len(PALETTE)], alpha=0.8)
-        ax.scatter(np.full(len(v), i), v, color="k", s=14, zorder=3)
-    ax.set_xticks(range(len(conds)), conds)
-    ax.set_ylabel(metric)
-    ax.set_title("PAM50 subtype prediction (cross-validated)")
-    _finish(fig, path)
-
-
-def plot_degree_bias(freq_df: pd.DataFrame, rho: float, path=None):
-    """
-    Top-n frequency of every disease as a function of its degree.
-    ---
-    Input:
-    - freq_df (type:pandas.DataFrame): Output of disease_frequency
-    - rho (type:float): Spearman correlation
-    - path (type:pathlib.Path or None): Output PNG file
-    ---
-    Output:
-    - None
-    """
-    fig, ax = plt.subplots(figsize=(6, 4))
-    ax.scatter(freq_df["degree"], freq_df["freq_in_top"], s=10, alpha=0.6, color=PALETTE[1])
-    ax.set_xscale("log")
-    ax.set_xlabel("Disease degree (number of neighbours)")
-    ax.set_ylabel("Fraction of patients with the disease in the top-n")
-    ax.set_title(f"Degree bias (Spearman = {rho:.2f})")
-    _finish(fig, path)
-
-
-#####################################################
-#------------ 2. Signature size --------------------#
-#####################################################
-def plot_signature_size(res: pd.DataFrame, n_classes: int, path):
-    """
-    Balanced accuracy of the PAM50 prediction as a function of the signature size.
-    ---
-    Input:
-    - res (type:pandas.DataFrame): Output of signature_size_cv
-    - n_classes (type:int): Number of subtypes (chance level)
-    - path (type:pathlib.Path or str): Output PNG file
-    ---
-    Output:
-    - None
-    """
-    stats = res.groupby(["condition", "k"])["balanced_accuracy"].agg(["mean", "std"]).reset_index()
-    style = {"signature_binary": ("binary signature (0/1)", "C0"),
-             "signature_weighted": ("weighted signature (z-score)", "C2"),
-             "graph": ("binary signature -> graph", "C3")}
-    fig, ax = plt.subplots(figsize=(8.5, 4))
-    for cond, (lab, col) in style.items():
-        s = stats[stats.condition == cond]
-        if len(s):
-            ax.errorbar(s["k"], s["mean"], yerr=s["std"], fmt="o-", color=col, ms=4, capsize=3, label=lab)
-    raw = stats[stats.condition == "raw_expression"].iloc[0]
-    ax.axhline(raw["mean"], color="C1", ls="-", lw=1.2, label=f"raw expression, all genes ({raw['mean']:.2f})")
-    ax.axhline(1 / n_classes, color="k", ls="--", lw=0.8, label="chance")
-    ax.set_xscale("log")
-    ax.set_xlabel("signature size k (number of genes, log scale)")
-    ax.set_ylabel("balanced accuracy (CV)")
-    ax.set_ylim(0, 1)
-    ax.set_title("PAM50 subtype prediction by signature size")
-    ax.legend(fontsize=8, loc="upper left", bbox_to_anchor=(1.02, 1), frameon=False)
-    ax.spines[["top", "right"]].set_visible(False)
-    fig.tight_layout()
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-#############################
-#------------ 3. Patient specificity --------------------#
-#############################
+##########################################################
+#------------ 1. Patient specificity --------------------#
+##########################################################
 def plot_specificity(res: pd.DataFrame, path):
     """
     AUROC of every target with CI, null controls and significance stars.
@@ -248,9 +149,9 @@ def plot_specificity(res: pd.DataFrame, path):
     print(f"Figure : {path.resolve()}")
 
 
-#############################
-#------------ 4. Healthy tissue as reference (overlap_healthy.py) --------------------#
-#############################
+##################################################################################
+#------------ 2. Ablations of the profile (main.py versions) --------------------#
+##################################################################################
 REAL_BLUE = "#257de0"
 NR_COND = {"real": ("real", REAL_BLUE), "random": ("random genes", "#c8c8c8"),
            "degree_matched": ("degree-matched genes", "#8c8c8c")}
@@ -390,17 +291,9 @@ def fig_normal_summary(summary: pd.DataFrame, per_patient: pd.DataFrame, spec: p
     print(f"  {path}")
 
 
-
-
-
-
-
-
-
-
-#############################
-#------------ 5. Which PageRank? (main.py pagerank) --------------------#
-#############################
+#########################################################################
+#------------ 3. Which PageRank? (main.py pagerank) --------------------#
+#########################################################################
 @_style(**NR_RC)
 def fig_pagerank_grid(res: pd.DataFrame, spec: pd.DataFrame, choice: pd.DataFrame, current: str, n_drugs: int,
                       n_diseases: int, path):
@@ -468,147 +361,19 @@ def fig_pagerank_grid(res: pd.DataFrame, spec: pd.DataFrame, choice: pd.DataFram
     print(f"  {path}")
 
 
-@_style(**NR_RC)
-def fig_top_diseases(table: pd.DataFrame, path, titles: dict | None = None):
-    """
-    Diseases most often in the top 10 of the real patients, one panel per setting
-    (blue = 'breast' disease), with their number of genes in the graph.
-    ---
-    Input:
-    - table (type:pandas.DataFrame): Output of analysis.top_disease_table
-    - path (type:pathlib.Path or str): Output PNG file
-    - titles (type:dict or None): Setting -> panel title
-    ---
-    Output:
-    - None
-    """
-    configs = list(dict.fromkeys(table["config"]))
-    n = table.groupby("config").size().max()
-    fig, axes = plt.subplots(1, len(configs), figsize=(6.4 * len(configs), 0.32 * n + 1.6), squeeze=False)
-    for ax, cfg in zip(axes[0], configs):
-        d = table[table.config == cfg].reset_index(drop=True)
-        y = np.arange(len(d))[::-1]
-        ax.barh(y, d["pct_patients"], color=[REAL_BLUE if b else "#c8c8c8" for b in d["is_breast"]],
-                edgecolor="white", height=0.75)
-        for yi, (p, g) in zip(y, zip(d["pct_patients"], d["n_genes"])):
-            ax.text(p + 0.8, yi, f"{g} gene{'s' if g > 1 else ''}", va="center", fontsize=7.5, color=INK2)
-        ax.set_yticks(y, [nm if len(nm) <= 42 else nm[:40] + "…" for nm in d["disease"]], fontsize=8)
-        ax.set_xlim(0, min(100, d["pct_patients"].max() * 1.25 + 5))
-        ax.set_xlabel("% of patients with the disease in their top 10")
-        ax.set_title((titles or {}).get(cfg, cfg))
-        ax.grid(axis="x", color="#e6e6e6", lw=0.6)
-        ax.set_axisbelow(True)
-    fig.suptitle("Which diseases come out of the PageRank? (blue = 'breast' disease)", fontweight="bold",
-                 x=0.01, ha="left")
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
-    print(f"  {path}")
-
-
-@_style(**NR_RC)
-def fig_vote_n(summary: pd.DataFrame, spec: pd.DataFrame, n_drugs: int, n_classes: int, ceiling: float, path,
-               title: str, ceiling_node: str = "breast cancer"):
-    """
-    Rank vote as a function of the number of voting diseases, for a few PageRank settings ('pagerank'
-    column): real signatures (colour of the setting, 95 % CI band for the AUROCs, *: p < 0.05) vs the
-    two null controls (grey), pseudo-disease of the same setting as a dotted line.
-    ---
-    Input:
-    - summary (type:pandas.DataFrame): analysis.vote_comparison (summary) with a 'pagerank' column
-    - spec (type:pandas.DataFrame): analysis.vote_comparison (spec) with a 'pagerank' column
-    - n_drugs (type:int): Number of ranked drugs (chance = n / 2)
-    - n_classes (type:int): Number of subtypes (chance = 1 / n)
-    - ceiling (type:float): Median rank with the real disease node (NaN = no line)
-    - path (type:pathlib.Path or str): Output PNG file
-    - title (type:str): Title of the figure
-    - ceiling_node (type:str): Name of that node
-    ---
-    Output:
-    - None
-    """
-    settings = list(dict.fromkeys(summary["pagerank"]))
-    colors = {p: c for p, c in zip(settings, CONFIG_COLORS)}
-    styles = {p: ls for p, ls in zip(settings, ["-", "--", ":", "-."])}
-    au = spec[spec["auroc"].notna()]
-    targets = list(dict.fromkeys(au["target"]))
-    panels = [("median_rank", f"median rank (of {n_drugs} ; plus bas = mieux)", "A. Rank of the breast drugs")]
-    panels += [(t, "AUROC (0.5 = not specific)", f"{'BC'[k]}. Specificity: {t}") for k, t in enumerate(targets)]
-    panels += [("bacc_drugs", "balanced accuracy (5-fold CV)", "D. PAM50 subtype recovered\n    from the drugs"),
-               ("list_similarity", "mean Jaccard between patients", "E. Similarity of the top-20\n    (lower = more personalised)")]
-    fig, axes = plt.subplots(1, len(panels), figsize=(4.3 * len(panels), 4.6))
-    ns = sorted(summary.loc[summary.kind == "rrf", "n_vote"].unique())
-    for ax, (col, ylab, ttl) in zip(axes, panels):
-        is_auc = col in targets
-        for p in settings:
-            if is_auc:
-                d = au[(au.pagerank == p) & (au.target == col)]
-                val = "auroc"
-            else:
-                d, val = summary[summary.pagerank == p], col
-            v = d[d.kind == "rrf"]
-            for c, (lab, gray) in NR_COND.items():
-                dc = v[v.condition == c].sort_values("n_vote")
-                if c == "real":
-                    ax.plot(dc["n_vote"], dc[val], "o-", color=colors[p], lw=2.2, ms=6, zorder=3)
-                    if is_auc:
-                        ax.fill_between(dc["n_vote"], dc["ci_low"], dc["ci_high"], color=colors[p], alpha=0.12, lw=0)
-                        for x, y, pv in zip(dc["n_vote"], dc["auroc"], dc["perm_p"]):
-                            if pv < 0.05:
-                                ax.text(x, y + 0.015, "*", ha="center", fontsize=12, color=colors[p])
-                else:
-                    ax.plot(dc["n_vote"], dc[val], marker="o" if c == "random" else "s", ls=styles[p], color=gray,
-                            lw=1.2, ms=4, zorder=2)
-            pseudo = d[(d.kind == "pseudo") & (d.condition == "real")][val]
-            if len(pseudo):
-                ax.axhline(pseudo.iloc[0], color=colors[p], ls=":", lw=1.5)
-        if col == "median_rank":
-            ax.axhline(n_drugs / 2, color=INK, ls="--", lw=0.8)
-            if np.isfinite(ceiling):
-                ax.axhline(ceiling, color=INK2, ls="-.", lw=0.9)
-                ax.text(ns[0], ceiling, f" true node '{ceiling_node}'", va="bottom", fontsize=7.5, color=INK2)
-        if is_auc:
-            ax.axhline(0.5, color=INK, ls="--", lw=0.8)
-            ax.set_ylim(min(0.25, au[au.target == col]["ci_low"].min() - 0.03), 1.0)
-        if col == "bacc_drugs":
-            ax.axhline(1 / n_classes, color=INK, ls="--", lw=0.8)
-            ax.set_ylim(0, 1)
-        if col == "list_similarity":
-            ax.set_ylim(0, None)
-        ax.set_xscale("log")
-        ax.set_xticks(ns, [f"{n:g}" for n in ns])
-        ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
-        ax.set_xlabel("number of voting diseases")
-        ax.set_ylabel(ylab)
-        ax.set_title(ttl)
-        ax.grid(color="#e6e6e6", lw=0.6)
-        ax.set_axisbelow(True)
-    from matplotlib.lines import Line2D
-    handles = [Line2D([], [], color=colors[p], lw=2.2, marker="o", label=f"vote, PageRank {p}") for p in settings]
-    handles += [Line2D([], [], color=colors[p], ls=":", lw=1.5, label=f"pseudo-disease, PageRank {p}") for p in settings]
-    handles += [Line2D([], [], color=NR_COND[c][1], marker="o" if c == "random" else "s", lw=1.2,
-                       label=f"{NR_COND[c][0]} (line = setting)") for c in ("random", "degree_matched")]
-    fig.legend(handles=handles, loc="lower center", ncol=3, fontsize=8.5, frameon=False)
-    fig.suptitle(f"{title}   (*: permutation p < 0.05; band: 95% CI)", fontweight="bold", x=0.01, ha="left")
-    fig.tight_layout(rect=(0, 0.1, 1, 0.95))
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
-    print(f"  {path}")
-
-
-#############################
-#------------ 6. Shared colours of the report figures --------------------#
-#############################
-STEP_COLORS = ["#8c9aa6", "#257de0", "#00a07a"]
+###########################################################################
+#------------ 4. Shared colours of the report figures --------------------#
+###########################################################################
+# The baseline must NOT read as a null control: the controls are the greys of NR_COND,
+# so the first configuration gets a hue of its own (purple), not a grey.
+STEP_COLORS = ["#7b5ea7", "#257de0", "#00a07a"]
 
 
 
 
-
-
-#############################
-#------------ 7. Held-out evaluation (main.py final) --------------------#
-#############################
+##########################################################################
+#------------ 5. Held-out evaluation (main.py final) --------------------#
+##########################################################################
 EN_CONFIG = {"original": "baseline", "+ corrected PageRank": "+ corrected PageRank",
              "+ disease vote": "+ disease vote",
              "cohort (original)": "cohort reference", "normal |z|": "healthy tissue reference",
@@ -828,65 +593,9 @@ def fig_final(summary: pd.DataFrame, spec: pd.DataFrame, configs: list, n_drugs:
     _save_paper(fig, path)
 
 
-#############################
-#------------ 8. Healthy tissue reference (main.py healthy) --------------------#
-#############################
-@_style(**PAPER_RC)
-def fig_healthy(summary: pd.DataFrame, spec: pd.DataFrame, configs: list, n_drugs: int,
-                n_diseases: int, path, gene_set: str = "literature"):
-    """
-    Cohort reference vs healthy tissue reference on the uncorrected model, journal format
-    (English, two-column width): six panels, grouped bars real / random genes / degree-matched
-    genes. Saved as PNG and PDF.
-    ---
-    Input:
-    - summary (type:pandas.DataFrame): Rows of analysis.normal_ref_metrics with a 'config' column
-    - spec (type:pandas.DataFrame): Specificity rows with a 'config' column
-    - configs (type:list): Configuration names, in order (French keys of EN_CONFIG)
-    - n_drugs (type:int): Number of ranked drugs (chance rank = n / 2)
-    - n_diseases (type:int): Number of diseases (chance rank = n / 2)
-    - path (type:pathlib.Path or str): Output PNG file ('.pdf' saved next to it)
-    - gene_set (type:str): Gene list of panel A ('literature' or 'graph')
-    ---
-    Output:
-    - None
-    """
-    au = spec[spec["auroc"].notna()]
-    drug_t = [t for t in dict.fromkeys(au[au.objective == "2. drug"]["target"])][:2]
-    pct = f"pct_{gene_set}"
-    if pct not in summary.columns:
-        pct = next((c for c in summary.columns if c.startswith("pct_")), None)
-    titles = {"pct_literature": "Known breast cancer genes",
-              "pct_graph": "Graph breast genes"}
-    panels = []
-    if pct is not None:
-        panels.append((pct, 1, False, "signature genes (%)", None,
-                       titles.get(pct, "Target genes"), "{:.1f}"))
-    panels += [("hit@10", 100, False, "patients (%)", None, "Breast disease in top 10", "{:.1f}"),
-               ("breast_rank_median", 1, False, f"median rank (of {n_diseases})", n_diseases / 2,
-                "Breast disease rank", "{:.0f}"),
-               ("median_rank", 1, False, f"median rank (of {n_drugs})", n_drugs / 2,
-                "Breast cancer drug rank", "{:.0f}")]
-    panels += [(t, 1, True, "AUROC", 0.5, f"Specificity: {EN_TARGET.get(t, t)}", "{:.2f}")
-               for t in drug_t]
-    panels = panels[:6]
-
-    fig, axes = plt.subplots(2, 3, figsize=(7.09, 4.3))
-    axes = axes.ravel()
-    for k, (ax, (col, scale, is_auc, ylab, ref, ttl, fmt)) in enumerate(zip(axes, panels)):
-        get = _auc_getter(au, col) if is_auc else _value_getter(summary, col, scale)
-        _paper_panel(ax, configs, get, is_auc, fmt, ref, ylab, ttl, "ABCDEF"[k])
-    for ax in axes[len(panels):]:
-        ax.axis("off")
-
-    _paper_legend(fig)
-    fig.tight_layout(rect=(0, 0.055, 1, 1), h_pad=1.8, w_pad=1.4)
-    _save_paper(fig, path)
-
-
-#############################
-#------------ 9. Information flow along the pipeline (main.py flow) --------------------#
-#############################
+#######################################################################################
+#------------ 6. Parameter sweeps of the appendix (main.py sweep) --------------------#
+#######################################################################################
 @_style(**PAPER_RC)
 def fig_sweep(summary: pd.DataFrame, spec: pd.DataFrame, param: str, path, n_drugs: int,
               decision_target: str | None = None, ceiling: float = np.nan, log_x: bool = False):
@@ -913,6 +622,9 @@ def fig_sweep(summary: pd.DataFrame, spec: pd.DataFrame, param: str, path, n_dru
     au = spec[spec["auroc"].notna() & (spec["objective"] == "2. drug")]
     if decision_target is None and len(au):
         decision_target = list(dict.fromkeys(au["target"]))[0]
+    # A setting whose values are names (the aggregation of the vote) has no order: bars, not curves
+    numeric = pd.api.types.is_numeric_dtype(summary["value"])
+    order = list(dict.fromkeys(summary["value"]))
     panels = [("median_rank", "median rank (of %d)" % n_drugs, f"A. Breast drugs — rank",
                n_drugs / 2, "chance"),
               ("auroc", "AUROC", f"B. {decision_target} — DECIDES", 0.5, "chance"),
@@ -920,13 +632,21 @@ def fig_sweep(summary: pd.DataFrame, spec: pd.DataFrame, param: str, path, n_dru
     fig, axes = plt.subplots(1, 3, figsize=(7.09, 2.5))
     for ax, (col, ylab, title, ref, reflab) in zip(axes, panels):
         src = au[au["target"] == decision_target] if col == "auroc" else summary
-        for cond in list(NR_COND)[::-1]:                  # controls first, real drawn on top
-            d = src[src.condition == cond].sort_values("value")
+        conds = list(NR_COND)[::-1]                       # controls first, real drawn on top
+        for i, cond in enumerate(conds):
+            d = src[src.condition == cond]
             if not len(d):
                 continue
             lab, colour = NR_COND[cond]
-            ax.plot(d["value"], d[col], "-o", ms=3.0, lw=1.3 if cond == "real" else 0.9,
-                    color=colour, label=lab, zorder=3 if cond == "real" else 2)
+            z = 3 if cond == "real" else 2
+            if numeric:
+                d = d.sort_values("value")
+                ax.plot(d["value"], d[col], "-o", ms=3.0, lw=1.3 if cond == "real" else 0.9,
+                        color=colour, label=lab, zorder=z)
+            else:                                         # one group of bars per value
+                d = d.set_index("value").reindex(order)
+                x = np.arange(len(order)) + (i - (len(conds) - 1) / 2) * 0.27
+                ax.bar(x, d[col].to_numpy(), 0.25, color=colour, label=lab, zorder=z)
         if ref is not None:
             ax.axhline(ref, ls="--", lw=0.8, color=INK2, zorder=1)
             ax.annotate(reflab, (1.0, ref), xycoords=("axes fraction", "data"),
@@ -935,8 +655,11 @@ def fig_sweep(summary: pd.DataFrame, spec: pd.DataFrame, param: str, path, n_dru
             ax.axhline(ceiling, ls=":", lw=0.9, color="#e2711d", zorder=1)
             ax.annotate("ceiling", (0.0, ceiling), xycoords=("axes fraction", "data"),
                         ha="left", va="bottom", fontsize=5.8, color="#e2711d")
-        if log_x:
+        if log_x and numeric:
             ax.set_xscale("log")
+        if not numeric:
+            ax.set_xticks(np.arange(len(order)))
+            ax.set_xticklabels(order, fontsize=6)
         ax.set_title(title, loc="left")
         ax.set_xlabel(param)
         ax.set_ylabel(ylab)
@@ -944,6 +667,10 @@ def fig_sweep(summary: pd.DataFrame, spec: pd.DataFrame, param: str, path, n_dru
     fig.tight_layout()
     _save_paper(fig, path)
 
+
+#########################################################################################
+#------------ 7. Information flow along the pipeline (main.py flow) --------------------#
+#########################################################################################
 
 @_style(**PAPER_RC)
 def fig_flow(stages: pd.DataFrame, configs: list, stage_keys: list, stage_labels: list,
@@ -1091,9 +818,9 @@ def fig_flow_compact(stages: pd.DataFrame, configs: list, stage_keys: list, stag
     _save_paper(fig, path)
 
 
-#############################
-#------------ 10. Eigenvalue spectrum (main.py eigen) --------------------#
-#############################
+##########################################################################
+#------------ 8. Eigenvalue spectrum (main.py eigen) --------------------#
+##########################################################################
 @_style(**NR_RC)
 def fig_eigen_spectrum(res: dict, path):
     """
