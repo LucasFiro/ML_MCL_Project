@@ -901,6 +901,64 @@ def fig_healthy(summary: pd.DataFrame, spec: pd.DataFrame, configs: list, n_drug
 #------------ 9. Information flow along the pipeline (main.py flow) --------------------#
 #############################
 @_style(**PAPER_RC)
+def fig_sweep(summary: pd.DataFrame, spec: pd.DataFrame, param: str, path, n_drugs: int,
+              decision_target: str | None = None, ceiling: float = np.nan, log_x: bool = False):
+    """
+    Appendix study of ONE setting, journal format: the value of the setting on the x axis, three
+    panels sharing it. A. median rank of the breast drugs (lower is better), B. specificity AUROC
+    (the metric that DECIDES the retained value, marked in the title), C. between-patient
+    similarity (1 = every patient gets the same list). One line per condition: real signature and
+    the two null controls. Saved as PNG and PDF.
+    ---
+    Input:
+    - summary (type:pandas.DataFrame): Output of analysis.sweep_metrics (summary), every value
+    - spec (type:pandas.DataFrame): Output of analysis.sweep_metrics (spec), every value
+    - param (type:str): Name of the swept setting (x label)
+    - path (type:pathlib.Path or str): Output PNG file ('.pdf' saved next to it)
+    - n_drugs (type:int): Number of ranked drugs (chance rank = n / 2)
+    - decision_target (type:str or None): Specificity target drawn in panel B; None = the first one
+    - ceiling (type:float): Median rank with the real disease node (NaN = no line)
+    - log_x (type:bool): Log scale on the x axis (wide sweeps such as k or rrf_k)
+    ---
+    Output:
+    - None
+    """
+    au = spec[spec["auroc"].notna() & (spec["objective"] == "2. drug")]
+    if decision_target is None and len(au):
+        decision_target = list(dict.fromkeys(au["target"]))[0]
+    panels = [("median_rank", "median rank (of %d)" % n_drugs, f"A. Breast drugs — rank",
+               n_drugs / 2, "chance"),
+              ("auroc", "AUROC", f"B. {decision_target} — DECIDES", 0.5, "chance"),
+              ("list_similarity", "mean Jaccard", "C. Between-patient similarity", None, None)]
+    fig, axes = plt.subplots(1, 3, figsize=(7.09, 2.5))
+    for ax, (col, ylab, title, ref, reflab) in zip(axes, panels):
+        src = au[au["target"] == decision_target] if col == "auroc" else summary
+        for cond in list(NR_COND)[::-1]:                  # controls first, real drawn on top
+            d = src[src.condition == cond].sort_values("value")
+            if not len(d):
+                continue
+            lab, colour = NR_COND[cond]
+            ax.plot(d["value"], d[col], "-o", ms=3.0, lw=1.3 if cond == "real" else 0.9,
+                    color=colour, label=lab, zorder=3 if cond == "real" else 2)
+        if ref is not None:
+            ax.axhline(ref, ls="--", lw=0.8, color=INK2, zorder=1)
+            ax.annotate(reflab, (1.0, ref), xycoords=("axes fraction", "data"),
+                        ha="right", va="bottom", fontsize=5.8, color=INK2)
+        if col == "median_rank" and np.isfinite(ceiling):
+            ax.axhline(ceiling, ls=":", lw=0.9, color="#e2711d", zorder=1)
+            ax.annotate("ceiling", (0.0, ceiling), xycoords=("axes fraction", "data"),
+                        ha="left", va="bottom", fontsize=5.8, color="#e2711d")
+        if log_x:
+            ax.set_xscale("log")
+        ax.set_title(title, loc="left")
+        ax.set_xlabel(param)
+        ax.set_ylabel(ylab)
+    axes[0].legend(frameon=False, fontsize=6, loc="best")
+    fig.tight_layout()
+    _save_paper(fig, path)
+
+
+@_style(**PAPER_RC)
 def fig_flow(stages: pd.DataFrame, configs: list, stage_keys: list, stage_labels: list,
              n_classes: int, path, skipped: str = "pseudo"):
     """
@@ -931,7 +989,7 @@ def fig_flow(stages: pd.DataFrame, configs: list, stage_keys: list, stage_labels
             ax = axes[r, j]
             d = stages[stages.config == cfg]
             used = set(d["stage"])
-            if skipped not in used:               # the vote has no pseudo-disease stage
+            if skipped is not None and skipped not in used:   # the vote has no pseudo-disease stage
                 k = stage_keys.index(skipped)
                 ax.axvspan(k - 0.42, k + 0.42, color="#f2f2f2", lw=0, zorder=0)
                 ax.text(k, 1.09, "not used", ha="center", va="top", fontsize=5.5, color=INK2)
