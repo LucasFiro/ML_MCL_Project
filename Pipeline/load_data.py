@@ -1,9 +1,6 @@
 """
-###########################################################################
 Reading of the raw files: TxGNN graph, TCGA-BRCA omics and normal tissue.
-
 Nothing is transformed here, modification on data are made in clean_data.py
-###########################################################################
 """
 from __future__ import annotations
 

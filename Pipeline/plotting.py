@@ -1,18 +1,5 @@
 """
 All the figures. Every function receives tables already computed and writes a PNG.
-
-Contents
-     1. Figures of main.py run
-     2. Signature size
-     3. Patient specificity
-     4. Healthy tissue as reference (overlap_healthy.py)
-     5. Which PageRank? (main.py pagerank)
-     6. Shared colours of the report figures
-     7. Held-out evaluation (main.py final)
-     8. Healthy tissue reference (main.py healthy)
-     9. Information flow along the pipeline (main.py flow)
-   10. Three-step summary          (main.py steps)
-   11. Held-out evaluation         (main.py final)
 """
 from __future__ import annotations
 
@@ -94,9 +81,9 @@ def _finish(fig, path):
 
 
 
-#############################
+#############################################################
 #------------ 1. Figures of main.py run --------------------#
-#############################
+#############################################################
 def plot_cv_results(cv: pd.DataFrame, path=None, metric="balanced_accuracy"):
     """
     Real vs null controls in cross-validation, one point per fold.
@@ -142,9 +129,9 @@ def plot_degree_bias(freq_df: pd.DataFrame, rho: float, path=None):
     _finish(fig, path)
 
 
-#############################
+#####################################################
 #------------ 2. Signature size --------------------#
-#############################
+#####################################################
 def plot_signature_size(res: pd.DataFrame, n_classes: int, path):
     """
     Balanced accuracy of the PAM50 prediction as a function of the signature size.

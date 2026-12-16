@@ -952,9 +952,9 @@ class ImprovedPatientToDrugModel(PatientToDrugModel):
         return out
 
 
-#############################################################################################
+#####################################################################################################
 #------------ 6. PCA shrinked profile (overlap weighting, random matrix theory) --------------------#
-#############################################################################################
+#####################################################################################################
 # The z-scores of one patient against a small healthy reference are noisy. The profile is projected
 # on the PCA basis of the cohort, every direction being weighted by its THEORETICAL overlap with the
 # true direction (spiked model): a direction under the Marchenko-Pastur bulk edge gets weight 0.

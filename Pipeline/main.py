@@ -17,28 +17,13 @@ Actions
                           every patient is then predicted by a model that never saw her
     none                  do nothing (default)
 
-The four figures of the report come from 'pagerank' (setting grid, appendix), 'healthy', 'flow' and
-'final'.
 
 The settings of every action are defined in ACTION_SETTINGS at the end of this file.
 
 Run from ML_MCL_Project/Pipeline. By default the data are read in ../Data, the tables are
 written in ../results/<experiment>/ and the figures in ../figures/<experiment>/.
 
-Examples
-    python main.py final                        # the main figure (held-out evaluation)
-    python main.py flow                         # where the patient's information is lost
-    python main.py healthy                      # healthy tissue as z-score reference
-    python main.py pagerank                     # PageRank setting grid (appendix)
-
-Code organisation
-    load_data.py   reading of the files (TxGNN graph, omics, normal tissue)
-    clean_data.py  ids -> genes, patients x genes matrix, tumour / normal (load_inputs)
-    model.py       signature -> PageRank -> pseudo-disease -> decoder, + PCA shrinked profile,
-                   + disease vote
-    analysis.py    metrics, null controls, evaluation, cross-validation, experiments
-    plotting.py    all the figures
-    tools.py       small computation helpers
+Code organisation is defined in the README.md file in the root directory of the project. 
 """
 from __future__ import annotations
 
@@ -56,10 +41,10 @@ from load_data import DRUG, restrict_drugs
 from model import (DEFAULT_PPR_RELATIONS, ImprovedPatientToDrugModel, OverlapPatientToDrugModel,
                    PatientToDrugModel, build_ppr_graph, indication_vector)
 
-##########################################################
+###################################################################
 #------------ Argparser new version hand made --------------------#
-##########################################################
-#--------------------- Parse command line arguments ------------------#
+###################################################################
+#--------------------- Parse command line arguments --------------#
 ACTIONS = ["run", "eigen", "signature-size", "versions", "pagerank", "healthy", "flow",
            "final", "none"]
 
@@ -83,9 +68,9 @@ print(f"Demanded action : {action}")
 print(50 * "#")
 
 
-#############################
+##################################################
 #------------ Shared helpers --------------------#
-#############################
+##################################################
 def fig_path(args, name):
     """
     Path of a figure: <fig-dir>/<last folder of --out>/<name> (folder created if needed).
@@ -119,9 +104,9 @@ def cache_dir(args):
 
 
 
-#############################
+######################################################
 #------------ run: full pipeline --------------------#
-#############################
+######################################################
 def cmd_run(args):
     """
     Full pipeline on one configuration: analyses, evaluation vs null controls, cross-validation.
@@ -141,15 +126,15 @@ def cmd_run(args):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    #############################
+    ##############################################
     #------------ 1. Loading --------------------#
-    #############################
+    ##############################################
     X, labels, patients, kg, col_nodes, ref = load_inputs(args, cache_dir(args), with_ref=True)
     X_ref = ref["X_ref"]
 
-    #############################
+    ############################################
     #------------ 2. Model --------------------#
-    #############################
+    ############################################
     graph = build_ppr_graph(kg, DEFAULT_PPR_RELATIONS)
     rel = indication_vector(kg, args.rel)
 
@@ -176,9 +161,9 @@ def cmd_run(args):
     pred = model.predict(X)
     print("Predictions: diseases", pred["disease_scores"].shape, "| drugs", pred["drug_scores"].shape)
 
-    #############################
+    ###############################################
     #------------ 3. Analysis --------------------#
-    #############################
+    ###############################################
     dis_names = kg.names(graph.disease_nodes)
     drug_names = kg.names(pred["drug_nodes"])
 
@@ -188,17 +173,17 @@ def cmd_run(args):
     print(freq.head(8).to_string(index=False))
     pl.plot_degree_bias(freq, rho, fig_path(args, "degree_bias.png"))
 
-    #############################
+    ###############################################################################
     #------------ 4. Sub-goals 1 and 2: real vs null controls --------------------#
-    #############################
+    ###############################################################################
     print("\nEvaluation (real vs null controls):")
     ev = an.evaluate_vs_nulls(model, X, args.target)
     print(ev.to_string())
     ev.to_csv(out / "evaluation_vs_nulls.csv")
 
-    #############################
+    ###########################################################
     #------------ 5. Rankings per patient --------------------#
-    #############################
+    ###########################################################
     top_d = np.argsort(-pred["disease_scores"], axis=1)[:, :args.top_n]
     top_m = np.argsort(-pred["drug_scores"], axis=1)[:, :args.top_n]
     pd.DataFrame({"patient": patients, "subtype": labels,
@@ -206,9 +191,9 @@ def cmd_run(args):
                   "top_drugs": ["; ".join(drug_names[r]) for r in top_m]}).to_csv(
         out / "patient_rankings.csv", index=False)
 
-    #############################
+    #########################################################################################
     #------------ 6. Cross-validation vs null controls (disease scores) --------------------#
-    #############################
+    #########################################################################################
     if not args.skip_cv:
         print("\nCross-validation (real vs null controls)...")
         cv = an.cross_validate(X, labels, factory, n_splits=args.n_splits)  # X_ref is passed through factory
@@ -219,23 +204,9 @@ def cmd_run(args):
     print(f"\nResults written in {out.resolve()}")
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-#############################
+##################################################
 #------------ signature-size --------------------#
-#############################
+##################################################
 def cmd_signature_size(args):
     """
     How much information does the signature keep depending on its size?
@@ -271,9 +242,9 @@ def cmd_signature_size(args):
 
 
 
-#############################
+###############################################################################################
 #------------ vote / pagerank: best model (PCA shrinked + healthy tissue) --------------------#
-#############################
+###############################################################################################
 def best_model_inputs(args) -> dict:
     """
     Data of the best model so far (healthy tissue reference, tumours only, drug pool), and the
@@ -511,9 +482,9 @@ def cmd_final(args):
                  ceiling=ceiling, ceiling_node=an.CEILING_NODE)
 
 
-#############################
+############################################################
 #------------ Settings of every action --------------------#
-#############################
+############################################################
 # Shared data settings (formerly add_data_args)
 DATA_SETTINGS = dict(data_dir="../Data", omics=["transcriptomics"], mapping_csv=None,
                      fig_dir="../figures")
@@ -533,9 +504,9 @@ BEST_MODEL_SETTINGS = dict(
 )
 
 
-#############################
+###################################################################################
 #------------ Healthy tissue reference (figure of the report) --------------------#
-#############################
+###################################################################################
 HEALTHY_CONFIGS = ["cohort (original)", "normal |z|"]   # keys of analysis.NORMAL_REF_CONFIGS
 
 
@@ -601,9 +572,9 @@ def cmd_healthy(args):
 
 
 
-#############################
+##############################################################################################
 #------------ Information flow along the pipeline (figure of the report) --------------------#
-#############################
+##############################################################################################
 def cmd_flow(args):
     """
     What survives of the patient at every stage of the pipeline, for the three configurations of
@@ -650,9 +621,9 @@ def cmd_flow(args):
 
 
 
-#############################
+#####################################################################################
 #------------ eigen: eigenvalue spectrum of the gene covariance --------------------#
-#############################
+#####################################################################################
 def cmd_eigen(args):
     """
     Spectrum of the gene covariance against the Marchenko-Pastur law and a permutation null:
@@ -680,9 +651,9 @@ def cmd_eigen(args):
     print(f"\nFigure: {path.resolve()}")
 
 
-#############################
+##################################################################################################
 #------------ versions: the earlier figures of the project (versions 1 to 5) --------------------#
-#############################
+##################################################################################################
 # PCA shrinked profile with the healthy tissue as reference, built by adding one change at a time.
 # Two versions of the start weights of the PageRank:
 #     signed   : +1 / -1 for an over / under-expressed gene ('abs_w' = z with its sign)
@@ -898,9 +869,9 @@ ACTION_FUNCTIONS = {
 }
 
 
-#############################
+###########################################################
 #------------ Run the action demanded --------------------#
-#############################
+###########################################################
 if __name__ == "__main__":
     if action == "none":
         print("No action demanded. Please refer to the README.md file in the root directory of the project.")

@@ -1,15 +1,6 @@
 """
 Data preparation: from the raw files to the patients x genes matrix aligned on the graph.
-
-    Description of the steps:
-    1. Translate the identifiers of the omics to their name in the knowledge graph.
-    2. Merge the requested omics into one patients x genes matrix. If asked, the healthy
-       (normal) tissue goes through the same steps and is put on the same scale as the tumours.
-    3. Remove the genes that are not in the knowledge graph.
-    4. Check for each sample if it is a tumour or normal tissue.
-    5. load_inputs does all of the above and returns the expression matrix, the PAM50 labels,
-       the patient identifiers, the knowledge graph, the global node index of every gene column
-       and, if asked, the normal tissue used as reference.
+Description of the steps can be found in the README.md file of the project.
 """
 from __future__ import annotations
 
