@@ -39,7 +39,7 @@ flowchart TB
 
     C["<b>Signature</b><br/>the k = 100 genes with the largest |profile|"]
 
-    D["<b>2 · Signed personalized PageRank</b><br/>= PPR(over-expressed) − PPR(under-expressed)<br/>restart weights: the signed profile value · α = 0.5<br/>gene–gene + gene–disease edges only<br/>null_z degree correction · diseases with ≥ 3 genes"]
+    D["<b>2 · Signed personalized PageRank</b><br/>= PPR(over-expressed) − PPR(under-expressed)<br/>restart weights: the signed profile value · α = 0.5<br/>gene-gene + gene-disease edges only<br/>null_z degree correction · diseases with ≥ 3 genes"]
 
     E["<b>Disease scores</b><br/>every disease of the graph"]
 
@@ -57,11 +57,11 @@ flowchart TB
     class B,C,D,E,F stage
 ```
 
-The diagram shows the **final pipeline**; the settings each stage can take are in the table
+The diagram shows the **final pipeline**, the settings each stage can take are in the table
 below, and the baselines it is compared against are the uncorrected PageRank and the averaged
 pseudo-disease, described further down.
 
-Drug–disease edges are **not** used in the PageRank, otherwise the evaluation would leak.
+Drug-disease edges are **not** used in the PageRank, otherwise the evaluation would leak.
 
 The `w_indication` vector is not labelled in the checkpoint: `find_relation_row` (`model.py`)
 finds it as the row of `w_rels` that best separates known indication pairs from random pairs (AUROC).
@@ -97,7 +97,7 @@ profile = (std_tumour / std_healthy) · z_shrunk + (mean_tumour − mean_healthy
 ```
 
 The number of directions comes from `python main.py eigen`, which compares the eigenvalue spectrum
-of the gene covariance with the Marchenko–Pastur law and with a permutation null.
+of the gene covariance with the Marchenko-Pastur law and with a permutation null.
 
 ### Disease vote
 
@@ -111,8 +111,7 @@ score(drug) = Σ_d  w_d / (60 + rank of the drug for disease d)      w_d ∝ pos
 
 ### Pseudo-disease
 
-The pseudo-disease (512-d) is the mean of the seed-gene embeddings (`genes`), the weighted mean of the
-top-10 disease embeddings (`diseases`), or the average of both (`mix`, default).
+The pseudo-disease is a vector in the same 512-dimensional space as the graph's node: the mean of the seed-gene embeddings (genes), the weighted mean of the top-10 disease embeddings (diseases), or the average of both (mix).
 
 Averaging loses the disease information: fed to the decoder, the `mix` pseudo-disease ranks
 breast-cancer drugs like a random disease does. This is why the final pipeline replaces it by the
@@ -155,7 +154,7 @@ Data/
 └── normal_methylation.pkl
 ```
 
-The first run maps Ensembl IDs to gene symbols with `mygene` (needs internet); the mapping is
+The first run maps Ensembl IDs to gene symbols with `mygene` (needs internet), the mapping is
 cached in `results/ensembl2symbol.csv`.
 
 ---
@@ -182,7 +181,7 @@ final pipeline (PCA-shrunk profile, healthy tissue, indicated drugs only).
 | `eigen` | A1 | eigenvalue spectrum of the gene covariance, justifies r = 81 |
 | `versions` | A2 | ablations of the profile: what the healthy reference and the PCA shrinkage add |
 | `pagerank` | A4 | which degree correction, α and minimum disease size, against the null controls |
-| `sweep` | A3, A5–A7 | one setting at a time: `k`, `std_floor_q`, `rrf_k`, `vote_n`, `vote_anchor_w`, `vote_agg` |
+| `sweep` | A3, A5-A7 | one setting at a time: `k`, `std_floor_q`, `rrf_k`, `vote_n`, `vote_anchor_w`, `vote_agg` |
 
 Every action but `final` works on the **training patients only** (`split="train"`): the test patients are
 kept unseen until the final figure. The setting swept by `sweep` is `param`, a key of `SWEEPS`.
@@ -284,14 +283,14 @@ measured, not as something that can be re-run.
 
 | Question | Result |
 |---|---|
-| Sub-goal 1: breast disease in the top-10 diseases | original 0.4 % of patients (below null controls, ~1 %); healthy-tissue reference + `min_disease_genes` 13–15 % vs ~1.5 % for nulls |
+| Sub-goal 1: breast disease in the top-10 diseases | original 0.4 % of patients (below null controls, ~1 %); healthy-tissue reference + `min_disease_genes` 13-15 % vs ~1.5 % for nulls |
 | PAM50 subtype (balanced acc.) at each stage: expression / signature / diseases / pseudo-disease / drugs; nulls | cohort reference 0.75 / 0.63 / 0.50 / 0.44 / 0.37; healthy reference 0.75 / 0.67 / 0.58 / 0.54 / 0.50; nulls ~0.20 |
 | Breast drugs, median rank: `hereditary breast ovarian cancer syndrome` node / `breast cancer` node / pseudo-disease, healthy reference / original `mix` / random disease | 19 / 2,485 / 5,662 / 6,732 / 6,930 |
 | Patient specificity (AUROC): Basal disease / anti-HER2 in Her2 / endocrine therapy in luminal | original 0.50 / 0.50 / 0.55; healthy reference (up genes) 0.65 / 0.58 / 0.62 |
 | Drug correction (`null_z`): breast drugs, median rank, real vs nulls | 2,760 vs ~2,950: the gain is mostly not patient-specific |
 | Better signature: known breast genes in the signature vs downstream drugs | up to 8× enrichment, but drug ranks stay at the null level (~3,000) |
 | Anchor `breast cancer`, λ = 0.25: median rank real vs nulls; endocrine therapy / anti-HER2 AUROC | 1,106 vs 1,130; 0.59 (nulls ~0.50) / 0.56 |
-| Anchor `subtype_pred`: anti-HER2 AUROC | 0.88–0.90 — driven by the subtype classifier, nulls reach the same |
+| Anchor `subtype_pred`: anti-HER2 AUROC | 0.88-0.90 — driven by the subtype classifier, nulls reach the same |
 
 In short, for this first pipeline: the healthy-tissue reference makes the signature biologically
 sounder and clearly improves the disease side, but the patient's information erodes at every stage and
@@ -306,8 +305,8 @@ but significant signal for endocrine therapy, and little beyond the subtype.
 ```
 ML_MCL_Project/
 ├── Pipeline/
-│   ├── main.py                   entry point, one action per experiment (settings in ACTION_SETTINGS)
-│   ├── load_data.py              knowledge graph, TCGA omics, healthy tissue, drug pool (restrict_drugs)
+│   ├── main.py                   entry point
+│   ├── load_data.py              load the data
 │   ├── clean_data.py             ids → gene symbols, patients × genes matrix, tumour / normal alignment
 │   ├── model.py                  signature, PCA-shrunk profile, PageRank, disease vote, drug scoring
 │   ├── analysis.py               metrics, null controls, specificity, train / test split, held-out evaluation
@@ -316,6 +315,8 @@ ML_MCL_Project/
 ├── Data/                         local data (not versioned)
 ├── results/                      tables, one folder per experiment (not versioned)
 ├── figures/                      figures, one folder per experiment
+├── README.md/
+├── plan_rapport.md/
 └── requirements.txt
 ```
 
