@@ -202,18 +202,38 @@ Tables go to `results/<action>/` and figures to `figures/<action>/`, with `-` re
 > those actions keep `force=False`: `force` only decides whether the final CSV tables are rebuilt, and
 > it must not throw away finished units. To recompute from scratch, delete `results/<action>/`.
 
-### Run everything (Windows, cmd)
+### Run everything (Windows, PowerShell)
 
-One log per action; UTF-8 output is needed when the output is redirected to a file.
+Set these once per terminal. The thread cap keeps the machine cool enough to finish a long run;
+UTF-8 is needed because the tables print greek letters and arrows.
 
-```bat
-set PYTHONUTF8=1
-for %a in (eigen versions pagerank flow final) do @(echo === %a === & (python main.py %a > ..\logs\%a.log 2>&1 && echo [ok] %a || echo [FAIL] %a))
+```powershell
+$env:OMP_NUM_THREADS = '2'; $env:OPENBLAS_NUM_THREADS = '2'; $env:PYTHONUTF8 = '1'
 ```
 
-The appendix sweeps are run one at a time, by setting `param` in `ACTION_SETTINGS["sweep"]`:
-`k`, `std_floor_q`, `rrf_k`, `vote_n`, `vote_anchor_w`, `vote_agg`. The `vote_*` and `rrf_k`
-sweeps cost **one** PageRank in total; `k` and `std_floor_q` refit the pipeline for every value.
+One command per figure. The sweep takes the setting to sweep as a second word, so nothing has to be
+edited in the file (without it, the `param` of `ACTION_SETTINGS["sweep"]` is used):
+
+| Figure | Command | Cost |
+|---|---|---|
+| A1 | `python main.py eigen` | short |
+| A2 | `python main.py versions` | one fit per version |
+| A4 | `python main.py pagerank` | 12 PageRanks (the longest action) |
+| R2 | `python main.py flow` | 3 configurations |
+| R1 | `python main.py final` | 3 configurations, held-out patients |
+| A5 | `python main.py sweep vote_agg` | shares one PageRank |
+| A5 | `python main.py sweep vote_n` | shares one PageRank |
+| A6 | `python main.py sweep vote_anchor_w` | shares one PageRank |
+| A7 | `python main.py sweep rrf_k` | shares one PageRank |
+| A7 | `python main.py sweep std_floor_q` | **one full refit per value** |
+| A3 | `python main.py sweep k` | **one full refit per value** |
+
+The four `vote_*` / `rrf_k` sweeps share **one** PageRank in total: the first of them writes
+`results/shared_vote_pagerank_<settings>.npz` and the others read it back. `k` and `std_floor_q`
+change the signature itself, so they refit the whole pipeline for every value — run those last.
+
+> **`results/` is not versioned.** A fresh clone starts with no cached table: every action above has
+> to be run once, even those whose figure is already committed in `figures/`.
 
 ---
 
@@ -229,7 +249,10 @@ controls, to `results/final_indicated/final_summary.csv`. The specificity verdic
 
 These results come from the pipeline **before** the PCA-shrunk profile, the corrected PageRank and the
 disease vote. They are what motivated those changes. Drug ranks are out of all drugs, so they cannot
-be compared with the ranks in the `_indicated` folders.
+be compared with the ranks in the `_indicated` folders. The action names quoted below
+(`signature-diag`, `compare`, `decoder`, ...) belonged to that pipeline and are **no longer in the
+code**: only the six actions of the table above exist. The numbers are kept as a record of what was
+measured, not as something that can be re-run.
 
 | Question | Result |
 |---|---|
@@ -262,12 +285,9 @@ ML_MCL_Project/
 │   ├── analysis.py               metrics, null controls, specificity, train / test split, held-out evaluation
 │   ├── plotting.py               figures of main.py
 │   └── tools.py                  small computation helpers
-├── Exploration/                  notebooks (data exploration, signature_study.ipynb)
 ├── Data/                         local data (not versioned)
-├── results/                      tables, one folder per experiment
+├── results/                      tables, one folder per experiment (not versioned)
 ├── figures/                      figures, one folder per experiment
-├── figure_archive/               figures of earlier runs
-├── logs/                         run logs
 └── requirements.txt
 ```
 

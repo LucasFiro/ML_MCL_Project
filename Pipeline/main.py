@@ -320,9 +320,11 @@ def cmd_final(args):
                                   valid=lambda t: list(dict.fromkeys(t[0]["config"])) == names)
     verdicts = an.specificity_verdicts(spec)
     verdicts.to_csv(out / "final_verdicts.csv", index=False)
-    ceiling = an.vote_ceiling_rank(
-        best_model(args, inp, X_fit=None if train is None else inp["X"][train],
-                   **an.ppr_model_kwargs(*configs[-1][1])), inp["ref_drugs"])
+    # Saved like the tables: redrawing the figure must not refit the whole pipeline again.
+    ceiling = float(an.partial_frame(out / "final_ceiling.csv", lambda: pd.DataFrame(
+        {"ceiling": [an.vote_ceiling_rank(
+            best_model(args, inp, X_fit=None if train is None else inp["X"][train],
+                       **an.ppr_model_kwargs(*configs[-1][1])), inp["ref_drugs"])]}))["ceiling"].iloc[0])
 
     pd.set_option("display.width", 240)
     pd.set_option("display.max_columns", 30)
@@ -648,38 +650,54 @@ def cmd_sweep(args):
                                 model.drug_std_ if null_z else None,
                                 **{"n": args.vote_n, **spec_of.get("extra", {}), **over})[0]
 
+    shared = {}   # filled on first use by shared_vote_scores(), then reused by every value
+
+    def shared_vote_scores():
+        """Model and disease scores shared by EVERY value of a 'vote' setting, computed once."""
+        # A 'vote' setting changes only the last step, so these scores are the same for every value
+        # AND for every 'vote' sweep: they are saved next to the results and read back by the others,
+        # so the PageRank (by far the longest part of the run) is paid once instead of four times.
+        # The settings are in the file name: changing one asks for another file instead of silently
+        # reusing scores computed with the old one.
+        if not shared:
+            m = best_model(args, inp, **ppr)
+            conds = an.null_conditions(m, inp["X"])
+            tag_fit = "_".join(str(x).replace(".", "p") for x in
+                               (*args.ppr, args.k, args.r, args.std_floor_q))
+            shared["model"] = m
+            shared["scores"] = an.partial_npz(
+                Path(args.out).parent / f"shared_vote_pagerank_{tag_fit}.npz",
+                lambda: {c: m.predict(inp["X"], seeds=s)["disease_scores"]
+                         for c, s in conds.items()})
+        return shared["model"], shared["scores"]
+
+    def value_scores(v):
+        """Model, disease scores per condition and vote options, for ONE value of the setting."""
+        if kind == "vote":                     # only the last step changes: one fit for all values
+            return (*shared_vote_scores(), {spec_of["arg"]: v})
+        m = best_model(args, inp, **{**ppr, args.param: v})      # the signature changes: full refit
+        conds = an.null_conditions(m, inp["X"])
+        return m, {c: m.predict(inp["X"], seeds=s)["disease_scores"]
+                   for c, s in conds.items()}, {}
+
+    def value_metrics(v):
+        """The two tables of ONE value: the real patients and the two null controls."""
+        m, preds, over = value_scores(v)
+        scores = {c: (D, drug_scores(m, D, **over)) for c, D in preds.items()}
+        print(f"  {args.param} = {v} done", flush=True)
+        return an.sweep_metrics(scores, inp["labels"], inp["tgt"], inp["ref_drugs"],
+                                inp["dis_t"], inp["drg_t"], args.param, v)
+
     def compute():
         """One (summary, specificity) pair per value, each saved as soon as it is done."""
+        (out / "partial").mkdir(parents=True, exist_ok=True)
         sums, specs = [], []
-        shared = None
         for v in values:
-
-            def compute_value(v=v):
-                """Metrics of ONE value of the swept setting."""
-                nonlocal shared
-                if kind == "vote":                 # one fit and one PageRank for every value
-                    if shared is None:
-                        m = best_model(args, inp, **ppr)
-                        conds = an.null_conditions(m, inp["X"])
-                        shared = (m, {c: m.predict(inp["X"], seeds=s) for c, s in conds.items()})
-                    m, preds = shared
-                    over = {spec_of["arg"]: v}
-                else:                              # the signature changes: full refit
-                    m = best_model(args, inp, **{**ppr, args.param: v})
-                    conds = an.null_conditions(m, inp["X"])
-                    preds = {c: m.predict(inp["X"], seeds=s) for c, s in conds.items()}
-                    over = {}
-                scores = {c: (p["disease_scores"], drug_scores(m, p["disease_scores"], **over))
-                          for c, p in preds.items()}
-                print(f"  {args.param} = {v} done", flush=True)
-                return an.sweep_metrics(scores, inp["labels"], inp["tgt"], inp["ref_drugs"],
-                                        inp["dis_t"], inp["drg_t"], args.param, v)
-
             tag = str(v).replace(".", "p")
-            (out / "partial").mkdir(parents=True, exist_ok=True)
             su, sp = cached_tables([out / "partial" / f"value_{tag}_summary.csv",
                                     out / "partial" / f"value_{tag}_specificity.csv"],
-                                   compute_value, args.force)
+                                   # v=v: the lambda must keep THIS value, not the last of the loop
+                                   lambda v=v: value_metrics(v), args.force)
             sums.append(su)
             specs.append(sp)
         return pd.concat(sums, ignore_index=True), pd.concat(specs, ignore_index=True)
@@ -690,8 +708,15 @@ def cmd_sweep(args):
                                   compute, args.force,
                                   valid=lambda t: sorted(map(str, set(t[0]["value"]))) ==
                                   sorted(map(str, values)))
-    an.specificity_verdicts(spec).to_csv(out / f"sweep_{args.param}_verdicts.csv", index=False)
-    ceiling = an.vote_ceiling_rank(best_model(args, inp, **ppr), inp["ref_drugs"])
+    # specificity_verdicts groups by 'config'; in a sweep one 'configuration' is one swept value
+    an.specificity_verdicts(spec.rename(columns={"value": "config"})) \
+      .rename(columns={"config": "value"}).to_csv(out / f"sweep_{args.param}_verdicts.csv", index=False)
+    # The ceiling needs a fitted model, so it is saved too: redrawing a figure from cached tables
+    # must not refit the whole pipeline (the longest and most fragile part of the run).
+    ceiling = float(an.partial_frame(
+        out / f"sweep_{args.param}_ceiling.csv",
+        lambda: pd.DataFrame({"ceiling": [an.vote_ceiling_rank(best_model(args, inp, **ppr),
+                                                               inp["ref_drugs"])]}))["ceiling"].iloc[0])
 
     pd.set_option("display.width", 240)
     pd.set_option("display.max_columns", 30)
