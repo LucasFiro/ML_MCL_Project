@@ -144,7 +144,7 @@ basis, the null statistics and the subtype classifier are fitted on the training
 applied to the held-out patients. Each patient is predicted by a model that never saw her.
 
 <!-- figure: figures/final_indicated/final.png -->
-<img src="figures/_placeholder.png" width="100%" alt="final">
+<img src="figures/final_indicated/final.png" width="100%" alt="final">
 
 ### `flow` — where the patient's information is lost
 
@@ -153,7 +153,7 @@ signature, PageRank, pseudo-disease, drugs), for the same three configurations. 
 is the two-panel version for the report, `flow.png` the detailed one.
 
 <!-- figure: figures/flow_indicated/flow_compact.png -->
-<img src="figures/_placeholder.png" width="100%" alt="flow">
+<img src="figures/flow_indicated/flow.png" width="100%" alt="flow">
 
 ### `healthy` — cohort reference vs healthy tissue reference
 
@@ -161,7 +161,7 @@ The two references compared on the model used at the time of that comparison: no
 no gene filter, no drug correction. Only the z-score reference and the std floor change.
 
 <!-- figure: figures/healthy_indicated/healthy.png -->
-<img src="figures/_placeholder.png" width="100%" alt="healthy">
+<img src="figures/healthy_indicated/healthy.png" width="100%" alt="healthy">
 
 ### `pagerank` — which PageRank settings
 

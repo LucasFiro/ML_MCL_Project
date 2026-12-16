@@ -38,8 +38,9 @@ import analysis as an
 import plotting as pl
 from clean_data import load_inputs
 from load_data import DRUG, restrict_drugs
-from model import (DEFAULT_PPR_RELATIONS, ImprovedPatientToDrugModel, OverlapPatientToDrugModel,
-                   PatientToDrugModel, build_ppr_graph, indication_vector)
+from model import (BREAST_NODE, DEFAULT_PPR_RELATIONS, ImprovedPatientToDrugModel,
+                   OverlapPatientToDrugModel, PatientToDrugModel, build_ppr_graph,
+                   indication_vector, vote_drug_scores)
 
 ###################################################################
 #------------ Argparser new version hand made --------------------#
@@ -254,7 +255,14 @@ def best_model_inputs(args) -> dict:
     - args (type:argparse.Namespace): Options (drug_pool, target, rel, ...); args.out gets '_indicated'
     ---
     Output:
-    - inp(type:dict): out, X, labels, kg, col_nodes, X_ref, graph, rel, drug_nodes, tgt, ref_drugs, dis_t, drg_t
+    - inp(type:dict): out, X, labels, kg, col_nodes, X_ref, graph, rel, drug_nodes, tgt, ref_drugs,
+      dis_t, drg_t, train, test
+    ---
+    Note:
+    args.split says which patients the action works on. 'train' (default) hands back the training
+    patients ONLY: every option study runs there, so the test patients play no part in the choice
+    of the settings. 'full' hands back everybody plus the indices 'train' and 'test', for the final
+    evaluation. 'all' switches the split off (old behaviour, nothing held out).
     """
     args.out += "_indicated" if args.drug_pool == "indicated" else ""
     out = Path(args.out)
@@ -271,10 +279,22 @@ def best_model_inputs(args) -> dict:
     tgt = an.target_diseases(dis_names, args.target)
     ref_drugs = an.reference_drugs(kg, graph.disease_nodes, tgt, drug_nodes)
     print(f"{len(tgt)} target diseases, {len(ref_drugs)} reference drugs ('{args.target}')")
+    labels = np.asarray(labels)
+    mode = getattr(args, "split", "train")
+    train = test = None
+    if mode != "all":
+        train, test = an.patient_split(labels, getattr(args, "test_size", 0.25),
+                                       getattr(args, "split_seed", 0))
+        print(f"Split of the patients (seed {getattr(args, 'split_seed', 0)}): "
+              f"{len(train)} train / {len(test)} test")
+        if mode == "train":                      # option studies: the test patients stay unseen
+            X, labels, train, test = X[train], labels[train], None, None
+            print(f"  -> this action works on the {len(X)} training patients")
     print("Specificity targets:")
-    return dict(out=out, X=X, labels=np.asarray(labels), kg=kg, col_nodes=col_nodes, X_ref=ref["X_ref"], graph=graph,
+    return dict(out=out, X=X, labels=labels, kg=kg, col_nodes=col_nodes, X_ref=ref["X_ref"], graph=graph,
                 rel=rel, drug_nodes=drug_nodes, dis_names=dis_names, tgt=tgt, ref_drugs=ref_drugs,
-                dis_t=an.disease_targets(dis_names), drg_t=an.drug_targets(kg.names(drug_nodes)))
+                dis_t=an.disease_targets(dis_names), drg_t=an.drug_targets(kg.names(drug_nodes)),
+                train=train, test=test)
 
 
 def best_model(args, inp: dict, X_fit=None, **ppr):
@@ -294,12 +314,14 @@ def best_model(args, inp: dict, X_fit=None, **ppr):
     Output:
     - model(type:OverlapPatientToDrugModel): Fitted model (drug_method='pseudo')
     """
-    ppr = {"degree_correct": args.degree_correct, **ppr}
-    return OverlapPatientToDrugModel(inp["kg"], inp["graph"], inp["col_nodes"], k=args.k, top_n=args.top_n,
-                                     emb_mode=args.emb_mode, rel=inp["rel"], X_ref=inp["X_ref"], r=args.r,
-                                     sig_mode="abs", seed_weight=args.seed_weight, std_floor_q=args.std_floor_q,
-                                     drug_correct=args.drug_correct,
-                                     **ppr).fit(inp["X"] if X_fit is None else X_fit)
+    kw = dict(k=args.k, top_n=args.top_n, emb_mode=args.emb_mode, rel=inp["rel"], X_ref=inp["X_ref"],
+              r=args.r, sig_mode="abs", seed_weight=args.seed_weight, std_floor_q=args.std_floor_q,
+              drug_correct=args.drug_correct, degree_correct=args.degree_correct,
+              vote_anchor=getattr(args, "vote_anchor", None),
+              vote_anchor_w=getattr(args, "vote_anchor_w", 0.0))
+    kw.update(ppr)        # the caller wins: PageRank settings, and any argument swept by 'sweep'
+    return OverlapPatientToDrugModel(inp["kg"], inp["graph"], inp["col_nodes"],
+                                     **kw).fit(inp["X"] if X_fit is None else X_fit)
 
 
 
@@ -443,16 +465,22 @@ def cmd_final(args):
     configs = [(n, tuple(p), d) for n, p, d in args.steps]
     names = [n for n, _, _ in configs]
 
-    print(f"\nCross-validation {args.n_splits} folds over the whole pipeline "
-          f"(vote on {args.vote_n} diseases):")
+    train, test = inp["train"], inp["test"]
+    splits = None if train is None else [(train, test)]
+    if splits is None:
+        print(f"\nCross-validation {args.n_splits} folds over the whole pipeline "
+              f"(vote on {args.vote_n} diseases):")
+    else:
+        print(f"\nFinal evaluation on the {len(test)} HELD-OUT patients "
+              f"(fitted on the {len(train)} others, vote on {args.vote_n} diseases):")
 
     def compute():
-        """K-fold predictions, then the metrics on the pooled out-of-fold predictions."""
+        """Fit on the training patients, then the metrics on the patients left out."""
         preds, model = an.holdout_predictions(
             lambda Xf, **kw: best_model(args, inp, X_fit=Xf, **kw), inp["X"], inp["labels"],
-            configs=configs, n_splits=args.n_splits, vote_n=args.vote_n)
+            configs=configs, n_splits=args.n_splits, vote_n=args.vote_n, splits=splits)
         su, sp = an.holdout_metrics(preds, inp["labels"], inp["tgt"], inp["ref_drugs"],
-                                    inp["dis_t"], inp["drg_t"])
+                                    inp["dis_t"], inp["drg_t"], rows=test)
         return su, sp
 
     summary, spec = cached_tables([out / "final_summary.csv", out / "final_specificity.csv"],
@@ -460,8 +488,9 @@ def cmd_final(args):
                                   valid=lambda t: list(dict.fromkeys(t[0]["config"])) == names)
     verdicts = an.specificity_verdicts(spec)
     verdicts.to_csv(out / "final_verdicts.csv", index=False)
-    ceiling = an.vote_ceiling_rank(best_model(args, inp, **an.ppr_model_kwargs(*configs[-1][1])),
-                                   inp["ref_drugs"])
+    ceiling = an.vote_ceiling_rank(
+        best_model(args, inp, X_fit=None if train is None else inp["X"][train],
+                   **an.ppr_model_kwargs(*configs[-1][1])), inp["ref_drugs"])
 
     pd.set_option("display.width", 240)
     pd.set_option("display.max_columns", 30)
@@ -501,6 +530,16 @@ BEST_MODEL_SETTINGS = dict(
     drug_correct="null_z",              # hub drugs corrected (per disease, before the vote)
     vote_ns=[10, 50],                   # numbers of voting diseases tested (rank vote)
     align_normals=True,
+    # Anchor inside the vote: 'breast cancer' votes for every patient, her own diseases share the
+    # rest. 0.0 = plain vote, 1.0 = every patient gets the anchor's ranking ('ceiling' line).
+    vote_anchor=None,                   # None or a disease name, e.g. model.BREAST_NODE
+    vote_anchor_w=0.0,                  # weight of the anchor in [0, 1]
+    # Train / test split of the patients, drawn once (same in every action: same size, same seed).
+    # 'train' = this action only sees the training patients, 'full' = final evaluation on the test
+    # patients, 'all' = no split at all (old behaviour).
+    split="train",
+    test_size=0.25,                     # share kept for the final figure
+    split_seed=0,                       # fixed: the split must not change between actions
 )
 
 
@@ -603,19 +642,25 @@ def cmd_flow(args):
     stages, = cached_tables([out / "flow_stages.csv"], compute, args.force,
                             valid=lambda t: list(dict.fromkeys(t[0]["config"])) == names)
 
+    # The pseudo-disease is not part of the final pipeline: its stage is hidden by default. The
+    # table keeps it, only the figure and the printed summary drop it.
+    show_pseudo = getattr(args, "show_pseudo", False)
+    shown = [(k, l) for k, l in an.FLOW_STAGES if show_pseudo or k != "pseudo"]
+    keys = [k for k, _ in shown]
+    labels = [l for _, l in shown]
+
     pd.set_option("display.width", 240)
     pd.set_option("display.max_columns", 30)
     for col in ("balanced_accuracy", "similarity"):
         print(f"\n{col} (real signature):")
         real = stages[stages.condition == "real"]
         print(real.pivot_table(index="config", columns="stage", values=col, sort=False)
-              .reindex(columns=[k for k, _ in an.FLOW_STAGES]).round(3).to_string())
+              .reindex(columns=keys).round(3).to_string())
     print(f"Chance: balanced accuracy {1 / len(set(inp['labels'])):.2f}")
     print("\nFigure :")
-    keys = [k for k, _ in an.FLOW_STAGES]
-    labels = [l for _, l in an.FLOW_STAGES]
     n_cls = len(set(inp["labels"]))
-    pl.fig_flow(stages, names, keys, labels, n_cls, fig_path(args, "flow.png"))
+    pl.fig_flow(stages, names, keys, labels, n_cls, fig_path(args, "flow.png"),
+                skipped="pseudo" if show_pseudo else None)
     pl.fig_flow_compact(stages, names, keys, labels, n_cls, fig_path(args, "flow_compact.png"))
 
 
@@ -775,6 +820,105 @@ def cmd_versions(args):
         print(verdicts.to_string(index=False), flush=True)
 
 
+#############################
+#------------ sweep: one setting at a time (appendix studies) --------------------#
+#############################
+# One generic action for every single-parameter appendix study. Two paths, because the cost is not
+# the same: 'model' changes the signature, so the whole pipeline is refitted for every value;
+# 'vote' only changes the last step, so ONE PageRank is computed and the votes are re-aggregated
+# for every value (a sweep of rrf_k costs one PageRank, not six).
+SWEEPS = {
+    "k":             dict(values=[10, 50, 100, 500, 1000], kind="model", log_x=True),
+    "std_floor_q":   dict(values=[0.0, 0.05, 0.1, 0.2, 0.3], kind="model"),
+    "r":             dict(values=[10, 40, 93, 200], kind="model"),
+    "rrf_k":         dict(values=[1, 10, 30, 60, 120, 200], kind="vote", arg="rrf_k", log_x=True),
+    "vote_n":        dict(values=[10, 50, 100, 200], kind="vote", arg="n", log_x=True),
+    "vote_anchor_w": dict(values=[0.0, 0.25, 0.5, 0.75, 1.0], kind="vote", arg="anchor_w",
+                          extra=dict(anchor_node=BREAST_NODE)),
+}
+
+
+def cmd_sweep(args):
+    """
+    Appendix study of ONE setting: every value against the two null controls, the three metrics of
+    the appendix (breast drug rank, specificity AUROC, between-patient similarity) and one figure.
+    Runs on the TRAINING patients only. The drug step is the vote, as in the final pipeline.
+    ---
+    Input:
+    - args (type:argparse.Namespace): Options of the 'sweep' command (param, ppr, vote_n, force, ...)
+    ---
+    Output:
+    - None
+    """
+    if args.param not in SWEEPS:
+        raise SystemExit(f"param must be one of {list(SWEEPS)}")
+    spec_of = SWEEPS[args.param]
+    values, kind = spec_of["values"], spec_of["kind"]
+    args.out = f"{args.out}_{args.param}"
+    inp = best_model_inputs(args)
+    out = inp["out"]
+    ppr = an.ppr_model_kwargs(*args.ppr)
+    null_z = args.drug_correct == "null_z"
+
+    def drug_scores(model, D, **over):
+        """Drug scores of the vote, with the settings of this value of the swept parameter."""
+        return vote_drug_scores(model.kg, model.graph, D, model.rel,
+                                model.drug_mean_ if null_z else None,
+                                model.drug_std_ if null_z else None,
+                                **{"n": args.vote_n, **spec_of.get("extra", {}), **over})[0]
+
+    def compute():
+        """One (summary, specificity) pair per value, concatenated."""
+        sums, specs = [], []
+        shared = None
+        for v in values:
+            if kind == "vote":                     # one fit and one PageRank for every value
+                if shared is None:
+                    m = best_model(args, inp, **ppr)
+                    conds = an.null_conditions(m, inp["X"])
+                    shared = (m, {c: m.predict(inp["X"], seeds=s) for c, s in conds.items()})
+                m, preds = shared
+                over = {spec_of["arg"]: v}
+            else:                                  # the signature changes: full refit
+                m = best_model(args, inp, **{**ppr, args.param: v})
+                conds = an.null_conditions(m, inp["X"])
+                preds = {c: m.predict(inp["X"], seeds=s) for c, s in conds.items()}
+                over = {}
+            scores = {c: (p["disease_scores"], drug_scores(m, p["disease_scores"], **over))
+                      for c, p in preds.items()}
+            su, sp = an.sweep_metrics(scores, inp["labels"], inp["tgt"], inp["ref_drugs"],
+                                      inp["dis_t"], inp["drg_t"], args.param, v)
+            sums.append(su)
+            specs.append(sp)
+            print(f"  {args.param} = {v} done", flush=True)
+        return pd.concat(sums, ignore_index=True), pd.concat(specs, ignore_index=True)
+
+    print(f"\nSweep of '{args.param}' ({kind} path, {len(values)} values): {values}")
+    summary, spec = cached_tables([out / f"sweep_{args.param}_summary.csv",
+                                   out / f"sweep_{args.param}_specificity.csv"],
+                                  compute, args.force,
+                                  valid=lambda t: sorted(map(str, set(t[0]["value"]))) ==
+                                  sorted(map(str, values)))
+    an.specificity_verdicts(spec).to_csv(out / f"sweep_{args.param}_verdicts.csv", index=False)
+    ceiling = an.vote_ceiling_rank(best_model(args, inp, **ppr), inp["ref_drugs"])
+
+    pd.set_option("display.width", 240)
+    pd.set_option("display.max_columns", 30)
+    print("\nSummary (real / random genes / degree-matched):")
+    print(summary.pivot_table(index="value", columns="condition",
+                              values=["median_rank", "list_similarity"], sort=False)
+          .round(3).to_string())
+    au = spec[(spec.objective == "2. drug") & spec.auroc.notna()]
+    if len(au):
+        target = list(dict.fromkeys(au["target"]))[0]
+        print(f"\nDeciding metric — AUROC '{target}':")
+        print(au[au.target == target].pivot_table(index="value", columns="condition",
+                                                  values="auroc", sort=False).round(3).to_string())
+    print("\nFigure :")
+    pl.fig_sweep(summary, spec, args.param, fig_path(args, f"sweep_{args.param}.png"),
+                 len(inp["drug_nodes"]), ceiling=ceiling, log_x=spec_of.get("log_x", False))
+
+
 ACTION_SETTINGS = {
     "run": dict(
         **DATA_SETTINGS, **MODEL_SETTINGS,
@@ -814,16 +958,17 @@ ACTION_SETTINGS = {
         min_genes=[0, 3],                   # min_disease_genes
         n_show=15,                          # diseases shown per setting (figure 2)
         n_candidates=2,                     # best settings retested with the vote (figure 3)
-        force=False,                        # True: recompute even if the CSV tables exist
+        force=True,                        # True: recompute even if the CSV tables exist
     ),
     "final": dict(
         **DATA_SETTINGS, **MODEL_SETTINGS,
         out="../results/final",             # '_indicated' added when drug_pool = 'indicated'
-        **{**BEST_MODEL_SETTINGS, "vote_ns": None},
+        # split='full': THE action evaluated on the held-out test patients
+        **{**BEST_MODEL_SETTINGS, "vote_ns": None, "split": "full"},
         steps=an.HOLDOUT_CONFIGS,           # same 3 configurations as the 'steps' action
-        n_splits=5,                         # folds of the held-out evaluation
+        n_splits=5,                         # folds, only used when split = 'all'
         vote_n=200,                         # voting diseases at the 'vote' configuration
-        force=False,
+        force=True,
     ),
     "flow": dict(
         **DATA_SETTINGS, **MODEL_SETTINGS,
@@ -831,7 +976,8 @@ ACTION_SETTINGS = {
         **{**BEST_MODEL_SETTINGS, "vote_ns": None},
         steps=an.HOLDOUT_CONFIGS,           # same 3 configurations as 'steps' and 'final'
         vote_n=200,                         # voting diseases at the 'vote' configuration
-        force=False,
+        show_pseudo=False,                  # the pseudo-disease stage is out of the figure
+        force=True,
     ),
     "eigen": dict(
         **DATA_SETTINGS,
@@ -843,6 +989,15 @@ ACTION_SETTINGS = {
         out="../results/versions",          # the figures go to ../results/fig1_* and fig2_*
         **{**BEST_MODEL_SETTINGS, "vote_ns": None},
         figure="all",                       # "fig1", "fig2" or "all"
+        force=False,
+    ),
+    "sweep": dict(
+        **DATA_SETTINGS, **MODEL_SETTINGS,
+        out="../results/sweep",             # '_<param>' and '_indicated' added
+        **{**BEST_MODEL_SETTINGS, "vote_ns": None},
+        param="rrf_k",                      # setting to sweep: a key of SWEEPS
+        ppr=("null_z", 0.5, 3),             # PageRank of the final pipeline, fixed here
+        vote_n=200,                         # voting diseases (overridden when param = 'vote_n')
         force=False,
     ),
     "healthy": dict(
@@ -866,6 +1021,7 @@ ACTION_FUNCTIONS = {
     "versions": cmd_versions,
     "healthy": cmd_healthy,
     "flow": cmd_flow,
+    "sweep": cmd_sweep,
 }
 
 

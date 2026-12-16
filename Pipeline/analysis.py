@@ -35,7 +35,7 @@ import pandas as pd
 from scipy.stats import rankdata
 from sklearn.linear_model import LogisticRegression, LogisticRegressionCV
 from sklearn.metrics import balanced_accuracy_score, f1_score, roc_auc_score
-from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.model_selection import StratifiedKFold, cross_val_predict, train_test_split
 from sklearn.pipeline import make_pipeline
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
@@ -1237,6 +1237,58 @@ HOLDOUT_CONFIGS = [
 ]
 
 
+def sweep_metrics(scores: dict, labels, tgt, ref_drugs, dis_t, drg_t, param: str, value,
+                  top: int = 20, seed: int = 0):
+    """
+    The three metrics of an appendix study, for ONE value of one setting. The same three everywhere,
+    so that every appendix figure reads the same way: median rank of the breast drugs (panel A),
+    specificity AUROC (panel B, the metric that decides) and between-patient similarity (panel C).
+    ---
+    Input:
+    - scores (type:dict): condition ('real', 'random', 'degree_matched') -> (disease scores, drug scores)
+    - labels (type:numpy.ndarray): Subtype of every patient
+    - tgt (type:numpy.ndarray): Positions of the 'breast' diseases
+    - ref_drugs (type:numpy.ndarray): Positions of the breast cancer drugs
+    - dis_t (type:list): Output of disease_targets
+    - drg_t (type:list): Output of drug_targets
+    - param (type:str): Name of the setting being swept
+    - value (type:object): Value of that setting
+    - top (type:int): Size of the top-N drug lists (between-patient similarity)
+    - seed (type:int): Random seed of the bootstrap and permutations
+    ---
+    Output:
+    - summary(type:pandas.DataFrame): One row per condition (param, value, condition, metrics)
+    - spec(type:pandas.DataFrame): Output of specificity_metrics, with 'param' and 'value'
+    """
+    rows = [{"param": param, "value": value, "condition": c, **hit_rate(D, tgt),
+             **drug_ranks(M, ref_drugs), "list_similarity": list_similarity(M, top)}
+            for c, (D, M) in scores.items()]
+    spec = specificity_metrics(None, None, labels, dis_t, drg_t, tgt, seed=seed,
+                               preds={c: {"disease_scores": D, "drug_scores": M}
+                                      for c, (D, M) in scores.items()})
+    return pd.DataFrame(rows), spec.assign(param=param, value=value)
+
+
+def patient_split(labels, test_size: float = 0.25, seed: int = 0):
+    """
+    Train / test split of the patients, drawn ONCE and stratified by subtype. The test patients are
+    kept out of every option study (signature size, PageRank settings, vote, anchor, ...): they are
+    only used for the final figure, so that the SELECTION of the settings is not made on them.
+    ---
+    Input:
+    - labels (type:numpy.ndarray): Subtype of every patient (stratification)
+    - test_size (type:float): Share of the patients kept for the final evaluation
+    - seed (type:int): Random seed; fixed, so the split is the same in every action
+    ---
+    Output:
+    - train(type:numpy.ndarray), test(type:numpy.ndarray): Sorted patient indices
+    """
+    labels = np.asarray(labels)
+    tr, te = train_test_split(np.arange(len(labels)), test_size=test_size, random_state=seed,
+                              stratify=labels)
+    return np.sort(tr), np.sort(te)
+
+
 def _fold_subtypes(F_train, y_train, F_test):
     """
     PAM50 subtype predicted for the held-out patients from one stage of the pipeline.
@@ -1258,7 +1310,7 @@ def _fold_subtypes(F_train, y_train, F_test):
 
 
 def holdout_predictions(make_model, X, labels, configs=None, n_splits: int = 5, vote_n: int = 200,
-                        seed: int = 0):
+                        seed: int = 0, splits=None):
     """
     Stratified K-fold over the patients: fit the pipeline on the training fold, keep the predictions
     of the held-out fold. Configurations that share the same PageRank settings share the same fitted
@@ -1269,9 +1321,13 @@ def holdout_predictions(make_model, X, labels, configs=None, n_splits: int = 5, 
     - X (type:numpy.ndarray): Expression matrix (patients x genes)
     - labels (type:numpy.ndarray): Subtype of every patient
     - configs (type:list or None): (name, PageRank settings, 'pseudo' or 'vote'); None = HOLDOUT_CONFIGS
-    - n_splits (type:int): Number of folds
+    - n_splits (type:int): Number of folds (ignored when splits is given)
     - vote_n (type:int): Number of voting diseases at a 'vote' step
     - seed (type:int): Random seed of the folds and of the null controls
+    - splits (type:list or None): (train indices, evaluated indices) pairs to use instead of the
+      K-fold. One pair = one train / test split: the model is fitted on the train patients and only
+      the test patients are predicted. Rows outside the evaluated indices stay at zero, so
+      holdout_metrics must then be given the same indices through `rows`.
     ---
     Output:
     - out(type:dict): config -> condition -> {'D': disease scores, 'M': drug scores,
@@ -1280,9 +1336,13 @@ def holdout_predictions(make_model, X, labels, configs=None, n_splits: int = 5, 
     """
     configs = HOLDOUT_CONFIGS if configs is None else configs
     labels = np.asarray(labels)
-    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    if splits is None:
+        splits = list(StratifiedKFold(n_splits=n_splits, shuffle=True,
+                                      random_state=seed).split(X, labels))
+    else:
+        splits = [(np.asarray(tr), np.asarray(te)) for tr, te in splits]
     out, model = {}, None
-    for fold, (tr, te) in enumerate(skf.split(X, labels)):
+    for fold, (tr, te) in enumerate(splits):
         cache = {}
         for name, ppr, drug in configs:
             if ppr not in cache:  # one fit (PCA + nulls) and one PageRank per condition, shared
@@ -1297,7 +1357,9 @@ def holdout_predictions(make_model, X, labels, configs=None, n_splits: int = 5, 
                 D = p["disease_scores"]
                 M = p["drug_scores"] if drug == "pseudo" else vote_drug_scores(
                     m.kg, m.graph, D, m.rel, m.drug_mean_ if null_z else None,
-                    m.drug_std_ if null_z else None, n=vote_n)[0]
+                    m.drug_std_ if null_z else None, n=vote_n,
+                    anchor_node=getattr(m, "vote_anchor", None),
+                    anchor_w=getattr(m, "vote_anchor_w", 0.0))[0]
                 r = cfg.setdefault(c, {"D": np.zeros_like(D), "M": np.zeros_like(M),
                                        "pam_dis": np.empty(len(X), dtype=object),
                                        "pam_drug": np.empty(len(X), dtype=object)})
@@ -1305,11 +1367,12 @@ def holdout_predictions(make_model, X, labels, configs=None, n_splits: int = 5, 
                 Fd = disease_features(D)
                 r["pam_dis"][te] = _fold_subtypes(Fd[tr], labels[tr], Fd[te])
                 r["pam_drug"][te] = _fold_subtypes(M[tr], labels[tr], M[te])
-            print(f"  pli {fold + 1}/{n_splits} : {name} done", flush=True)
+            print(f"  pli {fold + 1}/{len(splits)} : {name} done", flush=True)
     return out, model
 
 
-def holdout_metrics(preds: dict, labels, tgt, ref_drugs, dis_t, drg_t, top: int = 20, seed: int = 0):
+def holdout_metrics(preds: dict, labels, tgt, ref_drugs, dis_t, drg_t, top: int = 20, seed: int = 0,
+                    rows=None):
     """
     Metrics of every configuration on the pooled out-of-fold predictions, real vs null controls.
     ---
@@ -1322,6 +1385,9 @@ def holdout_metrics(preds: dict, labels, tgt, ref_drugs, dis_t, drg_t, top: int 
     - drg_t (type:list): Output of drug_targets
     - top (type:int): Size of the top-N drug lists
     - seed (type:int): Random seed of the bootstrap and permutations
+    - rows (type:numpy.ndarray or None): Patients the metrics are computed on (None = all of them).
+      Give the test indices when holdout_predictions was called with a single train / test split:
+      the patients outside that split were never predicted and their rows are still zero.
     ---
     Output:
     - summary(type:pandas.DataFrame): config, condition, hit@k, breast_rank_median, median_rank,
@@ -1329,22 +1395,24 @@ def holdout_metrics(preds: dict, labels, tgt, ref_drugs, dis_t, drg_t, top: int 
     - spec(type:pandas.DataFrame): Output of specificity_metrics with a 'config' column
     """
     labels = np.asarray(labels)
-    rows, specs = [], []
+    keep = np.arange(len(labels)) if rows is None else np.asarray(rows)
+    labels = labels[keep]
+    out_rows, specs = [], []
     for name, conds in preds.items():
         for c, r in conds.items():
-            D, M = r["D"], r["M"]
-            rows.append({"config": name, "condition": c, **hit_rate(D, tgt),
-                         "breast_rank_median": float(np.median(best_target_rank(D, tgt))) if len(tgt)
-                         else np.nan,
-                         **drug_ranks(M, ref_drugs), "list_similarity": list_similarity(M, top),
-                         "pam50_diseases": float(balanced_accuracy_score(labels, r["pam_dis"])),
-                         "pam50_drugs": float(balanced_accuracy_score(labels, r["pam_drug"]))})
+            D, M = r["D"][keep], r["M"][keep]
+            out_rows.append({"config": name, "condition": c, **hit_rate(D, tgt),
+                             "breast_rank_median": float(np.median(best_target_rank(D, tgt))) if len(tgt)
+                             else np.nan,
+                             **drug_ranks(M, ref_drugs), "list_similarity": list_similarity(M, top),
+                             "pam50_diseases": float(balanced_accuracy_score(labels, r["pam_dis"][keep])),
+                             "pam50_drugs": float(balanced_accuracy_score(labels, r["pam_drug"][keep]))})
         sp = specificity_metrics(None, None, labels, dis_t, drg_t, tgt, seed=seed,
-                                 preds={c: {"disease_scores": r["D"], "drug_scores": r["M"]}
+                                 preds={c: {"disease_scores": r["D"][keep], "drug_scores": r["M"][keep]}
                                         for c, r in conds.items()})
         specs.append(sp.assign(config=name))
         print(f"=== {name} : held-out metrics done", flush=True)
-    return pd.DataFrame(rows), pd.concat(specs, ignore_index=True)
+    return pd.DataFrame(out_rows), pd.concat(specs, ignore_index=True)
 
 
 #############################
@@ -1400,7 +1468,9 @@ def flow_metrics(make_model, X, labels, col_nodes, configs=None, vote_n: int = 2
             else:
                 feats["drugs"] = vote_drug_scores(m.kg, m.graph, p["disease_scores"], m.rel,
                                                   m.drug_mean_ if null_z else None,
-                                                  m.drug_std_ if null_z else None, n=vote_n)[0]
+                                                  m.drug_std_ if null_z else None, n=vote_n,
+                                                  anchor_node=getattr(m, "vote_anchor", None),
+                                                  anchor_w=getattr(m, "vote_anchor_w", 0.0))[0]
             for stage, F in feats.items():
                 rows.append({"config": name, "condition": c, "stage": stage,
                              "balanced_accuracy": stage_accuracy(F, labels),
