@@ -369,7 +369,8 @@ def drug_votes(S: np.ndarray, agg: str = "rrf", rrf_k: float = 60.0) -> np.ndarr
 
 def vote_drug_scores(kg: KnowledgeGraph, graph: PPRGraph, disease_scores: np.ndarray, rel: np.ndarray | None = None,
                      drug_mean: np.ndarray | None = None, drug_std: np.ndarray | None = None, n: int = 10,
-                     agg: str = "rrf", weight: str = "score", rrf_k: float = 60.0, batch: int = 64):
+                     agg: str = "rrf", weight: str = "score", rrf_k: float = 60.0, batch: int = 64,
+                     anchor_node: str | None = None, anchor_w: float = 0.0):
     """
     Drug scores of every patient = weighted vote of her top-n diseases, each one decoded separately.
     Patients are processed by batches: only the diseases present in the batch are decoded
@@ -387,17 +388,30 @@ def vote_drug_scores(kg: KnowledgeGraph, graph: PPRGraph, disease_scores: np.nda
     - weight (type:str): See disease_weights
     - rrf_k (type:float): See drug_votes
     - batch (type:int): Patients processed together
+    - anchor_node (type:str or None): Disease added to the voters of EVERY patient (None = none).
+      Vote transposition of the anchored variant: a real disease votes for everyone, the diseases
+      of the patient share what is left.
+    - anchor_w (type:float): Weight of the anchor in [0, 1]; the patient's diseases are scaled by
+      (1 - anchor_w). 0 = the vote as before, 1 = every patient gets the anchor's ranking.
     ---
     Output:
     - scores(type:numpy.ndarray): Matrix (patients x drugs)
     - drug_nodes(type:numpy.ndarray): Global indices of the drugs (columns)
     """
+    assert 0.0 <= anchor_w <= 1.0, "anchor_w must be in [0, 1]"
     drug_nodes = kg.nodes_of_type(DRUG)
     D = kg.embed(drug_nodes)
     DR = (D * (np.ones(D.shape[1], dtype=np.float32) if rel is None else rel)).T  # decoder, as score_drugs
     emb_dis = unit(kg.embed(graph.disease_nodes)).astype(np.float32)  # unit norm, as the drug null
     top = top_k_indices(disease_scores, n)
     w = disease_weights(np.take_along_axis(disease_scores, top, axis=1), weight)
+    if anchor_node is not None and anchor_w > 0:
+        pos = np.flatnonzero(graph.disease_nodes == find_disease(kg, anchor_node))
+        if not len(pos):
+            raise ValueError(f"anchor '{anchor_node}' is not a disease of the diffusion graph")
+        top = np.concatenate([top, np.full((len(top), 1), int(pos[0]), dtype=top.dtype)], axis=1)
+        w = np.concatenate([(1.0 - anchor_w) * w,
+                            np.full((len(w), 1), anchor_w, dtype=w.dtype)], axis=1)
     out = np.zeros((len(disease_scores), len(drug_nodes)), dtype=np.float32)
     for s in range(0, len(top), batch):
         t, ws = top[s:s + batch], w[s:s + batch]
@@ -841,7 +855,8 @@ class ImprovedPatientToDrugModel(PatientToDrugModel):
     def __init__(self, *args, X_ref: np.ndarray | None = None, min_disease_genes: int = 0,
                  drug_correct: str = "none", n_drug_null: int = 2000, std_floor_q: float = 0.0,
                  drug_method: str = "pseudo", vote_n: int | None = None, vote_agg: str = "rrf",
-                 vote_weight: str = "score", rrf_k: float = 60.0, **kwargs):
+                 vote_weight: str = "score", rrf_k: float = 60.0,
+                 vote_anchor: str | None = None, vote_anchor_w: float = 0.0, **kwargs):
         """
         Store the extra settings and pass the others to PatientToDrugModel.
         ---
@@ -857,6 +872,8 @@ class ImprovedPatientToDrugModel(PatientToDrugModel):
         - vote_agg (type:str): 'rrf', 'percentile' or 'linear' (see drug_votes)
         - vote_weight (type:str): 'score', 'rank' or 'uniform' (see disease_weights)
         - rrf_k (type:float): Smoothing of the reciprocal rank fusion
+        - vote_anchor (type:str or None): Disease that votes for every patient (None = none)
+        - vote_anchor_w (type:float): Weight of that anchor in [0, 1] (0 = plain vote)
         - **kwargs (type:dict): Keyword arguments of PatientToDrugModel
         ---
         Output:
@@ -866,6 +883,8 @@ class ImprovedPatientToDrugModel(PatientToDrugModel):
         assert drug_correct in DRUG_CORRECT_MODES, f"drug_correct must be in {DRUG_CORRECT_MODES}"
         assert drug_method in DRUG_METHODS, f"drug_method must be in {DRUG_METHODS}"
         assert vote_agg in VOTE_AGGS and vote_weight in DISEASE_WEIGHTS
+        assert 0.0 <= vote_anchor_w <= 1.0, "vote_anchor_w must be in [0, 1]"
+        self.vote_anchor, self.vote_anchor_w = vote_anchor, vote_anchor_w
         self.X_ref, self.min_disease_genes = X_ref, min_disease_genes
         self.drug_correct, self.n_drug_null = drug_correct, n_drug_null
         self.extractor.std_floor_q = std_floor_q
@@ -946,7 +965,9 @@ class ImprovedPatientToDrugModel(PatientToDrugModel):
             out["drug_scores"], out["drug_nodes"] = vote_drug_scores(
                 self.kg, self.graph, out["disease_scores"], self.rel,
                 self.drug_mean_ if null_z else None, self.drug_std_ if null_z else None,
-                n=self.vote_n, agg=self.vote_agg, weight=self.vote_weight, rrf_k=self.rrf_k)
+                n=self.vote_n, agg=self.vote_agg, weight=self.vote_weight, rrf_k=self.rrf_k,
+                anchor_node=getattr(self, "vote_anchor", None),
+                anchor_w=getattr(self, "vote_anchor_w", 0.0))
         elif null_z:
             out["drug_scores"] = (out["drug_scores"] - self.drug_mean_) / self.drug_std_
         return out
