@@ -71,7 +71,6 @@ finds it as the row of `w_rels` that best separates known indication pairs from 
 
 | Step | Original | Final |
 |---|---|---|
-
 | Model class | `PatientToDrugModel` (`model.py`) | `OverlapPatientToDrugModel` (`model.py`) |
 | z-score reference | tumour cohort | healthy breast tissue, std floored at its 10 % quantile |
 | Patient profile | z-scores | PCA-shrunk profile, 81 directions |
@@ -127,16 +126,12 @@ scores. It is set by `vote_anchor` and `vote_anchor_w` in `BEST_MODEL_SETTINGS`,
 
 With `vote_anchor_w = 1` every patient gets the anchor's own ranking, so breast-cancer drugs then rank
 well **by construction**: this variant is judged on personalisation (between-patient similarity) and on
-the specificity AUROC, never on the breast-drug rank. The earlier anchored variant, which moved a real
-disease embedding by the patient's deviation (`h = unit(h_anchor) + λ · deviation`), is no longer in
-the code.
-=======
-breast-cancer drugs like a random disease does. This is what `python main.py flow` measures, and what
-the disease vote replaces.
+the specificity AUROC, never on the breast-drug rank.
 
-> `model.py` also contains an **anchored variant**, which starts from a real disease node and moves it
-> by the patient-specific deviation. It is off by default (`anchor="none"`), no action uses it, and it
-> is not part of the final pipeline. It is kept because it was explored during the project.
+> `model.py` still contains the **earlier anchored variant**, which moved a real disease embedding by
+> the patient's deviation (`h = unit(h_anchor) + λ · deviation`). It is off by default
+> (`anchor="none"`), no action reaches it, and it is not part of the final pipeline. It is kept
+> because it was explored during the project.
 
 
 ---
@@ -175,7 +170,7 @@ cd Pipeline
 python main.py final            # held-out evaluation of the final pipeline
 ```
 
-### `final` — held-out evaluation of the final pipeline
+### The six actions
 
 Six actions, one per figure of `plan_rapport.md`: **R** = report, **A** = appendix. All of them use the
 final pipeline (PCA-shrunk profile, healthy tissue, indicated drugs only).
@@ -192,14 +187,17 @@ final pipeline (PCA-shrunk profile, healthy tissue, indicated drugs only).
 Every action but `final` works on the **training patients only** (`split="train"`): the test patients are
 kept unseen until the final figure. The setting swept by `sweep` is `param`, a key of `SWEEPS`.
 
-`final` and `flow` compare the same three configurations:
+`final` and `flow` compare the same three configurations (`analysis.HOLDOUT_CONFIGS`): the
+**baseline** (`stationary`, α = 0.15, no size filter, pseudo-disease), **+ corrected PageRank**
+(`null_z`, α = 0.5, ≥ 3 genes, pseudo-disease) and **+ disease vote** (same PageRank, rank vote of
+200 diseases). Only the propagation and the drug step change between them.
 
-Subtype accuracy and between-patient similarity at every stage of the pipeline (expression,
-signature, PageRank, pseudo-disease, drugs), for the same three configurations. `flow_compact.png`
-is the two-panel version for the report, `flow.png` the detailed one.
+`flow` measures subtype accuracy and between-patient similarity at every stage of the pipeline
+(expression, signature, PageRank, pseudo-disease, drugs). `flow_compact.png` is the two-panel
+version used in the report, `flow.png` the detailed one.
 
 <!-- figure: figures/flow_indicated/flow_compact.png -->
-<img src="figures/flow_indicated/flow.png" width="100%" alt="flow">
+<img src="figures/flow_indicated/flow_compact.png" width="100%" alt="flow">
 
 ### Train / test split
 
@@ -216,13 +214,13 @@ Tables go to `results/<action>/` and figures to `figures/<action>/`, with `-` re
 | Action | Main files |
 |---|---|
 | `final` | `final_summary.csv`, `final_specificity.csv`, `final_verdicts.csv`; `final.png` / `.pdf` |
-| `flow` | `flow_stages.csv`; `flow.png` / `.pdf` |
+| `flow` | `flow_stages.csv`; `flow.png` and `flow_compact.png` / `.pdf` |
 | `eigen` | `eigen_spectrum.csv`; `eigen_spectrum.png` |
-| `versions` | `normal_ref_summary.csv`, `normal_ref_specificity.csv`, `normal_ref_verdicts.csv`; 2 figures |
+| `versions` | in `results/fig1_signature_indicated/`: `normal_ref_summary.csv`, `normal_ref_per_patient.csv`, `normal_ref_specificity.csv`, `normal_ref_verdicts.csv`; 2 figures |
 | `pagerank` | `pagerank_grid.csv`, `pagerank_choice.csv`, `pagerank_grid_verdicts.csv`; `pagerank_1_grid.png` |
 | `sweep` | `sweep_<param>_summary.csv`, `sweep_<param>_specificity.csv`, `sweep_<param>_verdicts.csv`; `sweep_<param>.png` / `.pdf` (in `results/sweep_<param>/`) |
 
-> **Cached tables.** Every action reuses its CSV files when they exist. Changing a setting such as `k`,
+> **Cached tables.** Every action but `eigen` reuses its CSV files when they exist. Changing a setting such as `k`,
 > `r` or `vote_n` does **not** trigger a new computation: set `force=True` in `ACTION_SETTINGS`.
 
 > **Partial saves.** `final`, `flow` and `sweep` write one file per unit of work (a fold, a
@@ -248,7 +246,7 @@ edited in the file (without it, the `param` of `ACTION_SETTINGS["sweep"]` is use
 |---|---|---|
 | A1 | `python main.py eigen` | short |
 | A2 | `python main.py versions` | one fit per version |
-| A4 | `python main.py pagerank` | 12 PageRanks (the longest action) |
+| A4 | `python main.py pagerank` | 12 settings, 2 PageRanks replayed (the longest action) |
 | R2 | `python main.py flow` | 3 configurations |
 | R1 | `python main.py final` | 3 configurations, held-out patients |
 | A5 | `python main.py sweep vote_agg` | shares one PageRank |
@@ -334,11 +332,14 @@ ML_MCL_Project/
   (anti-HER2 for Her2, endocrine therapy for luminal), approximated with PAM50 labels.
 - `HER2 positive breast carcinoma` already has indication edges to anti-HER2 drugs in the graph,
   so part of the anti-HER2 result reflects what TxGNN learned, not a discovery.
-- `final` is the only action whose disease and drug metrics are held-out. The others compute them with a
-  model fitted on all patients (without labels); only their PAM50 predictions are cross-validated.
-- `final` refits the cohort statistics, the PCA and the PageRank null statistics in every fold, but the
-  settings themselves (81 directions, PageRank correction, 200 voting diseases) were chosen on the full
-  cohort, so its results may be slightly optimistic. The tumour / normal offset is also estimated on all patients.
+- `final` is the only action whose disease and drug metrics are held-out. The others compute them on
+  the training patients, with a model fitted on those same patients (without labels); only their PAM50
+  predictions are cross-validated.
+- `final` fits the cohort statistics, the PCA and the PageRank null statistics on the training
+  patients only, and the settings themselves (81 directions, PageRank correction, 200 voting diseases)
+  were chosen there too, so the test patients play no part in any choice. Two things are still shared
+  by both sides of the split: the tumour / normal offset, estimated on all patients, and the healthy
+  reference. The evaluation rests on a single train / test split, not on repeated folds.
 - The corrected PageRank raises between-patient similarity at the disease stage (`flow`): the model
   becomes very good at answering "breast cancer" for everyone, which improves sub-goal 1 and costs
   per-subtype specificity. The two sub-goals pull in opposite directions.
