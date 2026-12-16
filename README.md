@@ -24,27 +24,52 @@ is above both controls.
 ---
 
 ## Method
-
+ 
+```mermaid
+---
+config:
+  flowchart:
+    wrappingWidth: 460
+    curve: linear
+---
+flowchart TB
+    A["<b>Expression</b><br/>patients × genes"]
+ 
+    B["<b>1 · Patient profile</b><br/><i>reference</i> &nbsp;cohort / healthy breast tissue<br/><i>profile</i> &nbsp;plain z-scores / PCA-shrunk (r directions)"]
+ 
+    C["<b>Signature</b><br/>top-k genes of the patient (k = 100)"]
+ 
+    D["<b>2 · Personalized PageRank</b><br/>gene–gene + gene–disease edges only<br/><i>start weights</i> &nbsp;uniform / |z| / sign / signed z<br/><i>degree correction</i> &nbsp;none / stationary / null_z<br/><i>minimum disease size</i>"]
+ 
+    E["<b>Disease scores</b><br/>every disease of the graph"]
+ 
+    F["<b>3a · Pseudo-disease</b> &nbsp;<i>emb_mode = mix</i><br/>½ mean embedding of the signature genes<br/>+ ½ weighted mean of the top-10 diseases<br/>decoded <b>once</b>, null_z after the decoder"]
+ 
+    G["<b>3b · Disease vote</b><br/>each of the top-n diseases decoded <b>separately</b><br/>null_z per disease, then reciprocal rank fusion"]
+ 
+    H["<b>Ranked drugs</b><br/><i>pool</i> &nbsp;every drug / only those with a known indication"]
+ 
+    A --> B --> C
+    C -- "seed genes" --> D --> E
+    C -- "gene embeddings" --> F
+    E -- "top 10, weighted" --> F
+    E -- "top n" --> G
+    F -- "DistMult" --> H
+    G -- "DistMult" --> H
+ 
+    classDef io fill:#dcece1,stroke:#3f7d5c,stroke-width:1.5px,color:#102a1d
+    classDef stage fill:#e7eefb,stroke:#4a6fa5,stroke-width:1.5px,color:#102039
+    classDef branch fill:#fdf3e8,stroke:#c2854a,stroke-width:1.5px,color:#4a3318
+    class A,H io
+    class B,C,D,E stage
+    class F,G branch
 ```
-expression (patients × genes)
-  │  1. profile and signature: top-100 genes per patient
-  │     reference = cohort or healthy breast tissue; plain z-scores or PCA-shrunk profile
-  ▼
-seed genes ──2. Personalized PageRank on gene–gene + gene–disease edges──► disease scores
-  │            start weights: uniform / |z| / sign / signed z
-  │            degree correction: none / stationary / null_z
-  │            optional: diseases linked to < n genes never ranked first
-  ▼
-  3. from diseases to drugs, with TxGNN's DistMult decoder  Σ h_drug · w_indication · h_disease
-     pseudo-disease : one averaged embedding per patient, decoded once
-     disease vote   : each top disease is decoded separately and ranks the drugs, then they vote
-     optional: drug scores standardised against random real diseases (drug_correct = null_z)
-```
-
+ 
 Drug–disease edges are **not** used in the PageRank, otherwise the evaluation would leak.
-
+ 
 The `w_indication` vector is not labelled in the checkpoint: `find_relation_row` (`model.py`)
 finds it as the row of `w_rels` that best separates known indication pairs from random pairs (AUROC).
+ 
 
 ### Original and final pipelines
 
