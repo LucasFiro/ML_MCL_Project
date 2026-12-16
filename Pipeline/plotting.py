@@ -1,15 +1,5 @@
 """
 All the figures. Every function receives tables already computed and writes a PNG.
-
-Contents
-     1. Patient specificity
-     2. Ablations of the profile (main.py versions)
-     3. Which PageRank? (main.py pagerank)
-     4. Shared colours of the report figures
-     5. Held-out evaluation (main.py final)
-     6. Parameter sweeps of the appendix (main.py sweep)
-     7. Information flow along the pipeline (main.py flow)
-     8. Eigenvalue spectrum (main.py eigen)
 """
 from __future__ import annotations
 
@@ -91,9 +81,9 @@ def _finish(fig, path):
 
 
 
-#############################
+##########################################################
 #------------ 1. Patient specificity --------------------#
-#############################
+##########################################################
 def plot_specificity(res: pd.DataFrame, path):
     """
     AUROC of every target with CI, null controls and significance stars.
@@ -159,9 +149,9 @@ def plot_specificity(res: pd.DataFrame, path):
     print(f"Figure : {path.resolve()}")
 
 
-#############################
+##################################################################################
 #------------ 2. Ablations of the profile (main.py versions) --------------------#
-#############################
+##################################################################################
 REAL_BLUE = "#257de0"
 NR_COND = {"real": ("real", REAL_BLUE), "random": ("random genes", "#c8c8c8"),
            "degree_matched": ("degree-matched genes", "#8c8c8c")}
@@ -301,17 +291,9 @@ def fig_normal_summary(summary: pd.DataFrame, per_patient: pd.DataFrame, spec: p
     print(f"  {path}")
 
 
-
-
-
-
-
-
-
-
-#############################
+#########################################################################
 #------------ 3. Which PageRank? (main.py pagerank) --------------------#
-#############################
+#########################################################################
 @_style(**NR_RC)
 def fig_pagerank_grid(res: pd.DataFrame, spec: pd.DataFrame, choice: pd.DataFrame, current: str, n_drugs: int,
                       n_diseases: int, path):
@@ -379,9 +361,9 @@ def fig_pagerank_grid(res: pd.DataFrame, spec: pd.DataFrame, choice: pd.DataFram
     print(f"  {path}")
 
 
-#############################
+###########################################################################
 #------------ 4. Shared colours of the report figures --------------------#
-#############################
+###########################################################################
 # The baseline must NOT read as a null control: the controls are the greys of NR_COND,
 # so the first configuration gets a hue of its own (purple), not a grey.
 STEP_COLORS = ["#7b5ea7", "#257de0", "#00a07a"]
@@ -389,11 +371,9 @@ STEP_COLORS = ["#7b5ea7", "#257de0", "#00a07a"]
 
 
 
-
-
-#############################
+##########################################################################
 #------------ 5. Held-out evaluation (main.py final) --------------------#
-#############################
+##########################################################################
 EN_CONFIG = {"original": "baseline", "+ corrected PageRank": "+ corrected PageRank",
              "+ disease vote": "+ disease vote",
              "cohort (original)": "cohort reference", "normal |z|": "healthy tissue reference",
@@ -613,9 +593,9 @@ def fig_final(summary: pd.DataFrame, spec: pd.DataFrame, configs: list, n_drugs:
     _save_paper(fig, path)
 
 
-#############################
+#######################################################################################
 #------------ 6. Parameter sweeps of the appendix (main.py sweep) --------------------#
-#############################
+#######################################################################################
 @_style(**PAPER_RC)
 def fig_sweep(summary: pd.DataFrame, spec: pd.DataFrame, param: str, path, n_drugs: int,
               decision_target: str | None = None, ceiling: float = np.nan, log_x: bool = False):
@@ -688,9 +668,9 @@ def fig_sweep(summary: pd.DataFrame, spec: pd.DataFrame, param: str, path, n_dru
     _save_paper(fig, path)
 
 
-#############################
+#########################################################################################
 #------------ 7. Information flow along the pipeline (main.py flow) --------------------#
-#############################
+#########################################################################################
 
 @_style(**PAPER_RC)
 def fig_flow(stages: pd.DataFrame, configs: list, stage_keys: list, stage_labels: list,
@@ -838,9 +818,9 @@ def fig_flow_compact(stages: pd.DataFrame, configs: list, stage_keys: list, stag
     _save_paper(fig, path)
 
 
-#############################
+##########################################################################
 #------------ 8. Eigenvalue spectrum (main.py eigen) --------------------#
-#############################
+##########################################################################
 @_style(**NR_RC)
 def fig_eigen_spectrum(res: dict, path):
     """

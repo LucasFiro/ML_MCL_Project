@@ -24,20 +24,7 @@ The settings of every action are defined in ACTION_SETTINGS at the end of this f
 Run from ML_MCL_Project/Pipeline. By default the data are read in ../Data, the tables are
 written in ../results/<experiment>/ and the figures in ../figures/<experiment>/.
 
-Examples
-    python main.py final                        # R1: the main figure (held-out evaluation)
-    python main.py flow                         # R2: where the patient's information is lost
-    python main.py pagerank                     # A4: PageRank setting grid
-    python main.py sweep                        # one appendix sweep (param in ACTION_SETTINGS)
-
-Code organisation
-    load_data.py   reading of the files (TxGNN graph, omics, normal tissue)
-    clean_data.py  ids -> genes, patients x genes matrix, tumour / normal (load_inputs)
-    model.py       signature -> PageRank -> pseudo-disease -> decoder, + PCA shrinked profile,
-                   + disease vote
-    analysis.py    metrics, null controls, evaluation, experiments
-    plotting.py    all the figures
-    tools.py       small computation helpers
+Code organisation is defined in the README.md file in the root directory of the project. 
 """
 from __future__ import annotations
 
@@ -56,7 +43,7 @@ from model import (BREAST_NODE, DEFAULT_PPR_RELATIONS, ImprovedPatientToDrugMode
                    OverlapPatientToDrugModel, build_ppr_graph,
                    indication_vector, vote_drug_scores)
 
-##########################################################
+###################################################################
 #------------ Argparser new version hand made --------------------#
 ##########################################################
 #--------------------- Parse command line arguments ------------------#
@@ -90,9 +77,9 @@ print(f"Demanded action : {action}")
 print(50 * "#")
 
 
-#############################
+##################################################
 #------------ Shared helpers --------------------#
-#############################
+##################################################
 def fig_path(args, name):
     """
     Path of a figure: <fig-dir>/<last folder of --out>/<name> (folder created if needed).
@@ -126,9 +113,9 @@ def cache_dir(args):
 
 
 
-#############################
+###############################################################################################
 #------------ vote / pagerank: best model (PCA shrinked + healthy tissue) --------------------#
-#############################
+###############################################################################################
 def best_model_inputs(args) -> dict:
     """
     Data of the best model so far (healthy tissue reference, tumours only, drug pool), and the
@@ -345,16 +332,9 @@ def cmd_final(args):
                  ceiling=ceiling, ceiling_node=an.CEILING_NODE)
 
 
-#############################
+############################################################
 #------------ Settings of every action --------------------#
-#############################
-# PARTIAL SAVES. 'final', 'flow' and 'sweep' write one file per unit of work (a fold, a
-# configuration, a swept value) in results/<action>/partial/, as soon as that unit is done. If the
-# run stops in the middle, the SAME command picks it up where it stopped: the units on disk are read
-# back, only the missing ones are computed. This is why those actions keep force=False: 'force' only
-# tells whether the FINAL csv tables are recomputed, and it must not throw the finished units away.
-# To recompute an action from scratch, delete its results/<action>/ folder (or just its 'partial'
-# sub-folder, which is only a safety net and can always be deleted once the figure is out).
+############################################################
 # Shared data settings (formerly add_data_args)
 DATA_SETTINGS = dict(data_dir="../Data", omics=["transcriptomics"], mapping_csv=None,
                      fig_dir="../figures")
@@ -386,9 +366,9 @@ BEST_MODEL_SETTINGS = dict(
 
 
 
-#############################
+##############################################################################################
 #------------ Information flow along the pipeline (figure of the report) --------------------#
-#############################
+##############################################################################################
 def cmd_flow(args):
     """
     What survives of the patient at every stage of the pipeline, for the three configurations of
@@ -442,9 +422,9 @@ def cmd_flow(args):
 
 
 
-#############################
+#####################################################################################
 #------------ eigen: eigenvalue spectrum of the gene covariance --------------------#
-#############################
+#####################################################################################
 def cmd_eigen(args):
     """
     Spectrum of the gene covariance against the Marchenko-Pastur law and a permutation null:
@@ -478,9 +458,9 @@ def cmd_eigen(args):
     print(f"\nFigure: {path.resolve()}")
 
 
-#############################
+##################################################################################################
 #------------ versions: the earlier figures of the project (versions 1 to 5) --------------------#
-#############################
+##################################################################################################
 # PCA shrinked profile with the healthy tissue as reference, built by adding one change at a time.
 # Two versions of the start weights of the PageRank:
 #     signed   : +1 / -1 for an over / under-expressed gene ('abs_w' = z with its sign)
@@ -602,9 +582,9 @@ def cmd_versions(args):
         print(verdicts.to_string(index=False), flush=True)
 
 
-#############################
+###################################################################################
 #------------ sweep: one setting at a time (appendix studies) --------------------#
-#############################
+###################################################################################
 # One generic action for every single-parameter appendix study. Two paths, because the cost is not
 # the same: 'model' changes the signature, so the whole pipeline is refitted for every value;
 # 'vote' only changes the last step, so ONE PageRank is computed and the votes are re-aggregated
@@ -804,9 +784,9 @@ ACTION_FUNCTIONS = {
 }
 
 
-#############################
+###########################################################
 #------------ Run the action demanded --------------------#
-#############################
+###########################################################
 if __name__ == "__main__":
     if action == "none":
         print("No action demanded. Please refer to the README.md file in the root directory of the project.")
