@@ -59,7 +59,7 @@ flowchart TB
 | **2 · PageRank** | `α = 0.5`, 40 iterations, restart weight = the signed profile value, `null_z` degree correction, diseases with ≥ 3 genes |
 | **3 · vote** | `n = 200` voting diseases, DistMult `Σ h_drug · w_indication · h_disease`, `null_z` per drug *before* ranking, reciprocal rank fusion with `rrf_k = 60`, weights ∝ positive part of the PageRank score |
 
-The diagram shows the **final pipeline**; the baselines it is compared against are the
+The diagram shows the **final pipeline**: the baselines it is compared against are the
 uncorrected PageRank and the averaged pseudo-disease, described further down.
 
 Only a third of the disease nodes carry a gene edge, so the PageRank can only ever reach those:
