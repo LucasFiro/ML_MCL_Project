@@ -175,8 +175,10 @@ python main.py final            # held-out evaluation of the final pipeline
 
 ### The six actions
 
-Six actions, one per figure of `plan_rapport.md`: **R** = report, **A** = appendix. All of them use the
-final pipeline (PCA-shrunk profile, healthy tissue, indicated drugs only).
+Six actions, one per figure of `plan_rapport.md`: **R** = report, **A** = appendix. They all use the
+final pipeline (PCA-shrunk profile, healthy tissue, indicated drugs only), except `eigen`, which
+only needs the expression matrix, and `versions`, which is precisely the ablation that removes the
+healthy reference and the PCA shrinkage one at a time.
 
 | Action | Figure | Question |
 |---|---|---|
@@ -216,12 +218,12 @@ Tables go to `results/<action>/` and figures to `figures/<action>/`, with `-` re
 
 | Action | Main files |
 |---|---|
-| `final` | `final_summary.csv`, `final_specificity.csv`, `final_verdicts.csv`; `final.png` / `.pdf` |
+| `final` | `final_summary.csv`, `final_specificity.csv`, `final_verdicts.csv`, `final_ceiling.csv`; `final.png` and `final_compact.png` / `.pdf` |
 | `flow` | `flow_stages.csv`; `flow.png` and `flow_compact.png` / `.pdf` |
 | `eigen` | `eigen_spectrum.csv`; `eigen_spectrum.png` |
 | `versions` | in `results/fig1_signature_indicated/`: `normal_ref_summary.csv`, `normal_ref_per_patient.csv`, `normal_ref_specificity.csv`, `normal_ref_verdicts.csv`; 2 figures |
-| `pagerank` | `pagerank_grid.csv`, `pagerank_choice.csv`, `pagerank_grid_verdicts.csv`; `pagerank_1_grid.png` |
-| `sweep` | `sweep_<param>_summary.csv`, `sweep_<param>_specificity.csv`, `sweep_<param>_verdicts.csv`; `sweep_<param>.png` / `.pdf` (in `results/sweep_<param>/`) |
+| `pagerank` | `pagerank_grid.csv`, `pagerank_grid_specificity.csv`, `pagerank_choice.csv`, `pagerank_grid_verdicts.csv`; `pagerank_1_grid.png` |
+| `sweep` | `sweep_<param>_summary.csv`, `sweep_<param>_specificity.csv`, `sweep_<param>_verdicts.csv`, `sweep_<param>_ceiling.csv`; `sweep_<param>.png` / `.pdf` (in `results/sweep_<param>/`) |
 
 > **Cached tables.** Every action but `eigen` reuses its CSV files when they exist. Changing a setting such as `k`,
 > `r` or `vote_n` does **not** trigger a new computation: set `force=True` in `ACTION_SETTINGS`.
@@ -319,8 +321,8 @@ ML_MCL_Project/
 ├── Data/                         local data (not versioned)
 ├── results/                      tables, one folder per experiment (not versioned)
 ├── figures/                      figures, one folder per experiment
-├── README.md/
-├── plan_rapport.md/
+├── README.md
+├── plan_rapport.md
 └── requirements.txt
 ```
 
