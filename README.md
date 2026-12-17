@@ -29,27 +29,22 @@ is above both controls.
 ---
 config:
   flowchart:
-    wrappingWidth: 460
     curve: linear
+    nodeSpacing: 40
+    rankSpacing: 45
 ---
 flowchart TB
     A["<b>Expression</b><br/>patients × genes"]
-
-    B["<b>1 · Patient profile</b><br/>reference: healthy breast tissue (std floor q = 0.1)<br/>PCA-shrunk, r = 81 directions out of the noise bulk"]
-
-    C["<b>Signature</b><br/>the k = 100 genes with the largest |profile|"]
-
-    D["<b>2 · Signed personalized PageRank</b><br/>= PPR(over-expressed) − PPR(under-expressed)<br/>restart weights: the signed profile value · α = 0.5<br/>gene-gene + gene-disease edges only<br/>null_z degree correction · diseases with ≥ 3 genes"]
-
-    E["<b>Disease scores</b><br/>every disease of the graph"]
-
-    F["<b>3 · Disease vote</b><br/>each of the top n = 200 diseases decoded separately<br/>DistMult &nbsp;Σ h<sub>drug</sub> · w<sub>indication</sub> · h<sub>disease</sub><br/>null_z per drug, then reciprocal rank fusion (k = 60)<br/>weights ∝ positive part of the PageRank score"]
-
+    B["<b>1 · Patient profile</b><br/>healthy breast tissue as reference<br/>PCA-shrunk, 81 directions above the noise"]
+    C["<b>Signature</b><br/>the 100 genes with the largest |profile|"]
+    D["<b>2 · Signed personalized PageRank</b><br/>PPR(over-expressed) − PPR(under-expressed)<br/>gene-gene and gene-disease edges only"]
+    E["<b>Disease scores</b><br/>every disease reachable by the diffusion"]
+    F["<b>3 · Disease vote</b><br/>each top disease decoded on its own<br/>the rankings vote, not the scores"]
     G["<b>Ranked drugs</b><br/>the 1,801 drugs with a known indication"]
 
     A --> B --> C
-    C -- "seed genes + signed weights" --> D --> E
-    E -- "top 200, weighted" --> F --> G
+    C -- "signed weights" --> D --> E
+    E -- "top 200" --> F --> G
 
     classDef io fill:#dcece1,stroke:#3f7d5c,stroke-width:1.5px,color:#102a1d
     classDef stage fill:#e7eefb,stroke:#4a6fa5,stroke-width:1.5px,color:#102039
@@ -57,15 +52,23 @@ flowchart TB
     class B,C,D,E,F stage
 ```
 
-The diagram shows the **final pipeline**, the settings each stage can take are in the table
-below, and the baselines it is compared against are the uncorrected PageRank and the averaged
-pseudo-disease, described further down.
+| stage | settings |
+|---|---|
+| **1 · profile** | reference std floored at its 10th percentile (`std_floor_q = 0.1`), `r = 81` directions |
+| **2 · PageRank** | `α = 0.5`, 40 iterations, restart weight = the signed profile value, `null_z` degree correction, diseases with ≥ 3 genes |
+| **3 · vote** | `n = 200` voting diseases, DistMult `Σ h_drug · w_indication · h_disease`, `null_z` per drug *before* ranking, reciprocal rank fusion with `rrf_k = 60`, weights ∝ positive part of the PageRank score |
+
+The diagram shows the **final pipeline**; the baselines it is compared against are the
+uncorrected PageRank and the averaged pseudo-disease, described further down.
+
+Only a third of the disease nodes carry a gene edge, so the PageRank can only ever reach those:
+that is the connectivity limit discussed in the results.
 
 Drug-disease edges are **not** used in the PageRank, otherwise the evaluation would leak.
 
 The `w_indication` vector is not labelled in the checkpoint: `find_relation_row` (`model.py`)
 finds it as the row of `w_rels` that best separates known indication pairs from random pairs (AUROC).
- 
+
 
 ### Original and final pipelines
 
