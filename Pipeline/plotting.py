@@ -456,13 +456,16 @@ def _paper_panel(ax, configs, get, is_auc, fmt, ref, ylab, ttl, letter, ylim=Non
     ax.set_axisbelow(True)
 
 
-def _paper_legend(fig, extra=None):
+def _paper_legend(fig, extra=None, ncol=None, short=False):
     """
-    Shared bottom legend of the journal-format figures.
+    Shared bottom legend of the journal-format figures. Matplotlib never wraps a legend, so on a
+    one-column figure the entries must be stacked instead: ncol = 1 then, and shorter labels.
     ---
     Input:
     - fig (type:matplotlib.figure.Figure): Figure
     - extra (type:tuple or None): (handle, label) appended to the legend
+    - ncol (type:int or None): Columns of the legend (None = one per entry, side by side)
+    - short (type:bool): Shorten the first label, the full one being too wide for one column
     ---
     Output:
     - None
@@ -471,11 +474,14 @@ def _paper_legend(fig, extra=None):
     h = [Patch(facecolor=STEP_COLORS[1], edgecolor="white"),
          Patch(facecolor=NR_COND["random"][1], edgecolor="white"),
          Patch(facecolor=NR_COND["degree_matched"][1], edgecolor="white")]
-    lab = ["real signature (colour = configuration)", EN_COND["random"], EN_COND["degree_matched"]]
+    # The parenthesis has to stay even when short: the swatch can only carry ONE of the three
+    # configuration colours, so without it a reader reads "blue = real" and the others as controls
+    lab = ["real (colour = configuration)" if short else "real signature (colour = configuration)",
+           EN_COND["random"], EN_COND["degree_matched"]]
     if extra is not None:
         h.append(extra[0])
         lab.append(extra[1])
-    fig.legend(h, lab, loc="lower center", ncol=len(h), frameon=False,
+    fig.legend(h, lab, loc="lower center", ncol=ncol or len(h), frameon=False,
                bbox_to_anchor=(0.5, -0.005), columnspacing=1.6, handlelength=1.6)
 
 
@@ -562,17 +568,7 @@ def fig_final(summary: pd.DataFrame, spec: pd.DataFrame, configs: list, n_drugs:
     Output:
     - None
     """
-    au = spec[spec["auroc"].notna()]
-    drug_t = [t for t in dict.fromkeys(au[au.objective == "2. drug"]["target"])][:2]
-    panels = [("pam50_diseases", 1, False, "balanced accuracy", 1 / n_classes,
-               "PAM50 subtype from diseases", "{:.2f}"),
-              ("pam50_drugs", 1, False, "balanced accuracy", 1 / n_classes,
-               "PAM50 subtype from drugs", "{:.2f}"),
-              ("hit@10", 100, False, "patients (%)", None, "Breast disease in top 10", "{:.1f}"),
-              ("median_rank", 1, False, f"median rank (of {n_drugs})", n_drugs / 2,
-               "Breast cancer drug rank", "{:.0f}")]
-    panels += [(t, 1, True, "AUROC", 0.5, f"Specificity: {EN_TARGET.get(t, t)}", "{:.2f}")
-               for t in drug_t]
+    au, panels = _final_panels(spec, n_drugs, n_classes)
 
     fig, axes = plt.subplots(2, 3, figsize=(7.09, 4.3))
     axes = axes.ravel()
@@ -590,6 +586,80 @@ def fig_final(summary: pd.DataFrame, spec: pd.DataFrame, configs: list, n_drugs:
              f"true '{ceiling_node}' node (D)") if np.isfinite(ceiling) else None
     _paper_legend(fig, extra)
     fig.tight_layout(rect=(0, 0.055, 1, 1), h_pad=1.8, w_pad=1.4)
+    _save_paper(fig, path)
+
+
+def _final_panels(spec: pd.DataFrame, n_drugs: int, n_classes: int):
+    """
+    The six panels of the final evaluation, in the order A to F. Shared by the full figure and by
+    its compact version, so that a panel keeps the same letter in both.
+    ---
+    Input:
+    - spec (type:pandas.DataFrame): Output of analysis.holdout_metrics (spec)
+    - n_drugs (type:int): Number of ranked drugs (chance rank = n / 2)
+    - n_classes (type:int): Number of subtypes (chance accuracy = 1 / n)
+    ---
+    Output:
+    - (type:tuple): The rows of spec that carry an AUROC, and the list of panel descriptions
+    """
+    au = spec[spec["auroc"].notna()]
+    drug_t = [t for t in dict.fromkeys(au[au.objective == "2. drug"]["target"])][:2]
+    panels = [("pam50_diseases", 1, False, "balanced accuracy", 1 / n_classes,
+               "PAM50 subtype from diseases", "{:.2f}"),
+              ("pam50_drugs", 1, False, "balanced accuracy", 1 / n_classes,
+               "PAM50 subtype from drugs", "{:.2f}"),
+              ("hit@10", 100, False, "patients (%)", None, "Breast disease in top 10", "{:.1f}"),
+              ("median_rank", 1, False, f"median rank (of {n_drugs})", n_drugs / 2,
+               "Breast cancer drug rank", "{:.0f}")]
+    panels += [(t, 1, True, "AUROC", 0.5, f"Specificity: {EN_TARGET.get(t, t)}", "{:.2f}")
+               for t in drug_t]
+    return au, panels
+
+
+@_style(**PAPER_RC)
+def fig_final_compact(summary: pd.DataFrame, spec: pd.DataFrame, configs: list, n_drugs: int,
+                      n_classes: int, path, keep=("C", "D", "E"), ceiling: float = np.nan,
+                      ceiling_node: str = "breast cancer"):
+    """
+    The panels of fig_final that separate the three configurations, on a single row, for the body
+    of the report; the full six-panel figure then goes to the appendix. A panel keeps the letter it
+    has in fig_final, so the reader can match the two figures.
+    ---
+    Input:
+    - summary (type:pandas.DataFrame): Output of analysis.holdout_metrics (summary)
+    - spec (type:pandas.DataFrame): Output of analysis.holdout_metrics (spec)
+    - configs (type:list): Configuration names, in order (French keys of EN_CONFIG)
+    - n_drugs (type:int): Number of ranked drugs (chance rank = n / 2)
+    - n_classes (type:int): Number of subtypes (chance accuracy = 1 / n)
+    - path (type:pathlib.Path or str): Output PNG file ('.pdf' saved next to it)
+    - keep (type:tuple): Letters of the panels to draw, as they are lettered in fig_final
+    - ceiling (type:float): Median drug rank with the real disease node (NaN = no line)
+    - ceiling_node (type:str): Name of that node
+    ---
+    Output:
+    - None
+    """
+    au, panels = _final_panels(spec, n_drugs, n_classes)
+    kept = [(l, p) for l, p in zip("ABCDEF", panels) if l in keep]
+
+    # One column (3.4 in) for a single panel, the full two-column width (7.09 in) from three on.
+    # A narrow figure stacks its legend, so it needs to be taller to keep the same plotting area.
+    width = min(7.09, 2.1 * len(kept) + 1.3)
+    narrow = width < 5
+    fig, axes = plt.subplots(1, len(kept), figsize=(width, 3.0 if narrow else 2.5))
+    for ax, (letter, (col, scale, is_auc, ylab, ref, ttl, fmt)) in zip(np.atleast_1d(axes), kept):
+        get = _auc_getter(au, col) if is_auc else _value_getter(summary, col, scale)
+        _paper_panel(ax, configs, get, is_auc, fmt, ref, ylab, ttl, letter,
+                     ylim=(0, 1) if col.startswith("pam50") else None)
+        if col == "median_rank" and np.isfinite(ceiling):
+            ax.axhline(ceiling, color="#f47230", ls=":", lw=1.0)
+
+    from matplotlib.lines import Line2D
+    # The ceiling line only exists on panel D: no entry for it when that panel is not drawn
+    extra = (Line2D([], [], color="#f47230", ls=":", lw=1.2),
+             f"true '{ceiling_node}' node (D)") if np.isfinite(ceiling) and "D" in keep else None
+    _paper_legend(fig, extra, ncol=1 if narrow else None, short=narrow)
+    fig.tight_layout(rect=(0, 0.19 if narrow else 0.095, 1, 1), w_pad=1.4)
     _save_paper(fig, path)
 
 
