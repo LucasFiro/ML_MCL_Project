@@ -647,9 +647,12 @@ def fig_final_compact(summary: pd.DataFrame, spec: pd.DataFrame, configs: list, 
     width = min(7.09, 2.1 * len(kept) + 1.3)
     narrow = width < 5
     fig, axes = plt.subplots(1, len(kept), figsize=(width, 3.0 if narrow else 2.5))
+    # The letter is only there to tell the panels of one figure apart: a figure that holds a
+    # single panel does not need it, and a lone 'E' reads as a missing A to D.
+    solo = len(kept) == 1
     for ax, (letter, (col, scale, is_auc, ylab, ref, ttl, fmt)) in zip(np.atleast_1d(axes), kept):
         get = _auc_getter(au, col) if is_auc else _value_getter(summary, col, scale)
-        _paper_panel(ax, configs, get, is_auc, fmt, ref, ylab, ttl, letter,
+        _paper_panel(ax, configs, get, is_auc, fmt, ref, ylab, ttl, "" if solo else letter,
                      ylim=(0, 1) if col.startswith("pam50") else None)
         if col == "median_rank" and np.isfinite(ceiling):
             ax.axhline(ceiling, color="#f47230", ls=":", lw=1.0)
