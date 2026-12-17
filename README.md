@@ -29,6 +29,7 @@ is above both controls.
 ---
 config:
   flowchart:
+    wrappingWidth: 460
     curve: linear
     nodeSpacing: 40
     rankSpacing: 45
