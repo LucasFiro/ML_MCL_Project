@@ -330,6 +330,11 @@ def cmd_final(args):
     pl.fig_final(summary, spec, names, len(inp["drug_nodes"]), len(inp["dis_names"]),
                  len(set(inp["labels"])), args.n_splits, fig_path(args, "final.png"),
                  ceiling=ceiling, ceiling_node=an.CEILING_NODE)
+    # Body of the report: only the panels that separate the configurations. The six-panel figure
+    # above goes to the appendix. 'keep' uses the letters of fig_final, kept identical in both.
+    pl.fig_final_compact(summary, spec, names, len(inp["drug_nodes"]), len(set(inp["labels"])),
+                         fig_path(args, "final_compact.png"), keep=args.keep_panels,
+                         ceiling=ceiling, ceiling_node=an.CEILING_NODE)
 
 
 ############################################################
@@ -735,6 +740,9 @@ ACTION_SETTINGS = {
         steps=an.HOLDOUT_CONFIGS,           # same 3 configurations as the 'steps' action
         n_splits=5,                         # folds, only used when split = 'all'
         vote_n=200,                         # voting diseases at the 'vote' configuration
+        # Panels of the compact figure, lettered as in the six-panel one: C, D and E are the
+        # only ones whose three bars differ; A, B and F say the same in every configuration.
+        keep_panels=("E",),
         force=False,                        # see the note on the partial saves above
     ),
     "flow": dict(
